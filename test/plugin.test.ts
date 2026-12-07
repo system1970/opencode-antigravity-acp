@@ -4,6 +4,7 @@ import os from "node:os"
 import path from "node:path"
 import { Effect, Stream } from "effect"
 import {
+  AcpProcess,
   AgyNotFoundError,
   FALLBACK_MODELS,
   buildAgySpawnEnv,
@@ -14,6 +15,8 @@ import {
   resolveAcpAuthMethod,
   resolveAgyBinary,
   type AcpDiscoveredModel,
+  type AcpPermissionOutcome,
+  type AcpPermissionRequestParams,
   type AcpSessionUpdate,
 } from "../src/acp-client.js"
 import {
@@ -3610,6 +3613,347 @@ rl.on("line", (line) => {
       const launcher = path.join(dir, "fake-agy")
       fs.writeFileSync(launcher, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(bin)}\n`, { mode: 0o755 })
       expect(await discoverAcpModels(dir, { binaryPath: launcher })).toEqual([])
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe("permission request validation and allow_once enforcement", () => {
+  const SID = "oc-perm-1"
+  const ACP_SID = "acp-perm-1"
+  const OPTS = [
+    { optionId: "opt-always", name: "Allow always", kind: "allow_always" },
+    { optionId: "opt-once", name: "Allow once", kind: "allow_once" },
+    { optionId: "opt-reject-always", name: "Reject always", kind: "reject_always" },
+    { optionId: "opt-reject", name: "Reject once", kind: "reject_once" },
+  ] as const
+
+  const validParams = (overrides: Record<string, unknown> = {}): AcpPermissionRequestParams =>
+    ({
+      sessionId: ACP_SID,
+      toolCall: {
+        toolCallId: "tc-1",
+        name: "run_command",
+        kind: "execute",
+        title: "Run command",
+        locations: [{ path: "/workspace/file.ts" }],
+      },
+      options: [...OPTS],
+      ...overrides,
+    }) as AcpPermissionRequestParams
+
+  function makePermBridge(opts: {
+    assert?: (input: any) => Promise<void>
+    mode?: "auto" | "default" | "accept-edits" | "plan"
+    withSnapshot?: boolean
+    warmSpare?: boolean
+  } = {}) {
+    const assertCalls: any[] = []
+    const ctx = {
+      location: { directory: "/tmp" },
+      storage: {
+        get: () => Effect.succeed(undefined),
+        set: () => Effect.void,
+        remove: () => Effect.void,
+      },
+      permission: {
+        assert: (input: any) => {
+          assertCalls.push(input)
+          return Effect.tryPromise({
+            try: () => (opts.assert ?? (async () => {}))(input),
+            catch: (e) => e as Error,
+          })
+        },
+      },
+    } as any
+
+    const permissionHandlers: Array<{
+      proc: any
+      ask: (params: AcpPermissionRequestParams) => Promise<AcpPermissionOutcome>
+    }> = []
+    let finishPrompt: (() => void) | undefined
+
+    const createProc = (procOpts: any) => {
+      const proc: any = {
+        isClosed: false,
+        initialize: async () => ({}),
+        authenticate: async () => ({}),
+        newSession: async () => ({ sessionId: ACP_SID }),
+        resumeSession: async () => ({ sessionId: ACP_SID }),
+        setMode: async () => ({}),
+        setModel: async () => ({}),
+        setConfigOption: async () => ({}),
+        prompt: async () =>
+          await new Promise<{ stopReason: string }>((resolve) => {
+            finishPrompt = () => resolve({ stopReason: "end_turn" })
+          }),
+        notifyCancel: () => {
+          finishPrompt?.()
+        },
+        closeSession: async () => ({}),
+        dispose: async () => {
+          proc.isClosed = true
+          finishPrompt?.()
+        },
+      }
+      permissionHandlers.push({
+        proc,
+        ask: (params) => procOpts.onPermissionRequest(params),
+      })
+      return proc
+    }
+
+    const bridge = new SessionBridgeManager(ctx, "/tmp", undefined, { createProc })
+    if (opts.withSnapshot !== false) {
+      bridge.updateContextSnapshot(SID, { systemText: "", agent: "code-agent", tools: {} })
+    }
+
+    async function startActiveTurn() {
+      finishPrompt = undefined
+      if (opts.mode) await bridge.setMode(SID, opts.mode)
+      if (opts.warmSpare) await (bridge as any).ensureWarmSpare()
+      const lm = bridge.createLanguageModel("gemini-4-neon")
+      const { stream } = await lm.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+        headers: { "x-opencode-session-id": SID, "x-opencode-variant": "" },
+      } as any)
+      const reader = stream.getReader()
+      const drain = (async () => {
+        while (!(await reader.read()).done) {}
+      })()
+      const deadline = Date.now() + 2000
+      while (!finishPrompt && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 5))
+      }
+      if (!finishPrompt) throw new Error("turn did not reach prompt()")
+      return {
+        ask: (params: AcpPermissionRequestParams) =>
+          permissionHandlers[permissionHandlers.length - 1]!.ask(params),
+        askProc: (idx: number, params: AcpPermissionRequestParams) =>
+          permissionHandlers[idx]!.ask(params),
+        finish: async () => {
+          finishPrompt?.()
+          await drain
+        },
+      }
+    }
+
+    return { bridge, assertCalls, permissionHandlers, startActiveTurn }
+  }
+
+  test("default mode: allowed assert selects exact allow_once (not allow_always) with bound session and agent", async () => {
+    const { bridge, assertCalls, startActiveTurn } = makePermBridge({ mode: "default" })
+    const turn = await startActiveTurn()
+    const outcome = await turn.ask(validParams())
+    expect(outcome).toEqual({ outcome: "selected", optionId: "opt-once" })
+    expect(assertCalls).toHaveLength(1)
+    expect(assertCalls[0].sessionID).toBe(SID)
+    expect(assertCalls[0].agent).toBe("code-agent")
+    expect(assertCalls[0].resources).toEqual(["/workspace/file.ts"])
+    await turn.finish()
+    await bridge.disposeAll()
+  })
+
+  test("default mode: rejected assert selects exact reject_once (not reject_always or substring deny), else cancels", async () => {
+    const { bridge, assertCalls, startActiveTurn } = makePermBridge({
+      mode: "default",
+      assert: async () => {
+        throw new Error("denied")
+      },
+    })
+    const turn = await startActiveTurn()
+    expect(await turn.ask(validParams())).toEqual({ outcome: "selected", optionId: "opt-reject" })
+    expect(
+      await turn.ask(
+        validParams({
+          options: [
+            { optionId: "opt-once", kind: "allow_once" },
+            { optionId: "opt-deny-custom", kind: "other" },
+            { optionId: "opt-reject-always", kind: "reject_always" },
+          ],
+        }),
+      ),
+    ).toEqual({ outcome: "cancelled" })
+    expect(assertCalls).toHaveLength(2)
+    await turn.finish()
+    await bridge.disposeAll()
+  })
+
+  test("mcp_oc_ tool name prefix does not bypass ctx.permission.assert", async () => {
+    const { bridge, assertCalls, startActiveTurn } = makePermBridge({
+      mode: "default",
+      assert: async () => {
+        throw new Error("denied")
+      },
+    })
+    const turn = await startActiveTurn()
+    const outcome = await turn.ask(
+      validParams({
+        toolCall: { toolCallId: "tc-spoof", name: "mcp_oc_execute", kind: "execute", title: "Shell" },
+      }),
+    )
+    expect(assertCalls).toHaveLength(1)
+    expect(outcome).toEqual({ outcome: "selected", optionId: "opt-reject" })
+    await turn.finish()
+    await bridge.disposeAll()
+  })
+
+  test("never selects allow_always, substring allow optionId, or opts[0] when allow_once is absent", async () => {
+    const noAllowOnce = [
+      { optionId: "allow_all", kind: "allow_always" },
+      { optionId: "opt-first", kind: "other" },
+      { optionId: "opt-reject", kind: "reject_once" },
+    ]
+    for (const mode of ["default", "auto"] as const) {
+      const { bridge, assertCalls, startActiveTurn } = makePermBridge({ mode })
+      const turn = await startActiveTurn()
+      const outcome = await turn.ask(validParams({ options: noAllowOnce }))
+      expect(assertCalls).toHaveLength(0)
+      expect(outcome).toEqual({ outcome: "selected", optionId: "opt-reject" })
+      await turn.finish()
+      await bridge.disposeAll()
+    }
+  })
+
+  for (const [label, overrides] of [
+    ["missing options", { options: undefined }],
+    ["empty options", { options: [] }],
+    ["option without optionId", { options: [{ kind: "allow_once" }, { optionId: "opt-reject", kind: "reject_once" }] }],
+    ["duplicate optionId", { options: [{ optionId: "dup", kind: "allow_once" }, { optionId: "dup", kind: "reject_once" }] }],
+    ["missing toolCall", { toolCall: undefined }],
+    ["non-object toolCall", { toolCall: "execute" }],
+    ["array toolCall", { toolCall: [] }],
+    ["missing toolCallId", { toolCall: { name: "execute", kind: "execute" } }],
+    ["empty toolCallId", { toolCall: { toolCallId: "", name: "execute", kind: "execute" } }],
+    ["missing sessionId", { sessionId: undefined }],
+    ["wrong sessionId", { sessionId: "other-acp-session" }],
+  ] as const) {
+    test(`malformed or out-of-scope permission request (${label}) cancels before assert`, async () => {
+      for (const mode of ["default", "auto"] as const) {
+        const { bridge, assertCalls, startActiveTurn } = makePermBridge({ mode })
+        const turn = await startActiveTurn()
+        const outcome = await turn.ask(validParams(overrides as Record<string, unknown>))
+        expect(assertCalls).toHaveLength(0)
+        expect(outcome).toEqual({ outcome: "cancelled" })
+        await turn.finish()
+        await bridge.disposeAll()
+      }
+    })
+  }
+
+  test("stale proc (including replaced warm spare) and inactive/settled turns cancel before assert", async () => {
+    for (const mode of ["default", "auto"] as const) {
+      const { bridge, assertCalls, startActiveTurn } = makePermBridge({ mode, warmSpare: true })
+      const turn1 = await startActiveTurn()
+      // After the turn settles, no active turn owns permission requests.
+      await turn1.finish()
+      expect(await turn1.askProc(0, validParams())).toEqual({ outcome: "cancelled" })
+
+      // Reset replaces the warm-spare proc with a fresh proc; the old proc's callback must fail closed even during a new turn.
+      await bridge.resetSession(SID)
+      const turn2 = await startActiveTurn()
+      expect(await turn2.askProc(0, validParams())).toEqual({ outcome: "cancelled" })
+      // The new proc's valid request succeeds with exact allow_once (via assert in default mode, directly in auto mode).
+      expect(await turn2.ask(validParams())).toEqual({ outcome: "selected", optionId: "opt-once" })
+      expect(assertCalls).toHaveLength(mode === "default" ? 1 : 0)
+      await turn2.finish()
+      await bridge.disposeAll()
+    }
+  })
+
+  test("default mode refuses without falling back to 'build' when no agent snapshot is recorded", async () => {
+    const { bridge, assertCalls, startActiveTurn } = makePermBridge({
+      mode: "default",
+      withSnapshot: false,
+    })
+    const turn = await startActiveTurn()
+    const outcome = await turn.ask(validParams())
+    expect(assertCalls).toHaveLength(0)
+    expect(outcome).toEqual({ outcome: "selected", optionId: "opt-reject" })
+    await turn.finish()
+    await bridge.disposeAll()
+  })
+
+  test("post-await approval or rejection returns cancelled when turn was interrupted while awaiting assert", async () => {
+    for (const rejectAfter of [false, true]) {
+      let release!: () => void
+      let fail!: (err: Error) => void
+      const gate = new Promise<void>((res, rej) => {
+        release = res
+        fail = rej
+      })
+      const { bridge, assertCalls, startActiveTurn } = makePermBridge({
+        mode: "default",
+        assert: () => gate,
+      })
+      const turn = await startActiveTurn()
+      const pendingOutcome = turn.ask(validParams())
+      const deadline = Date.now() + 2000
+      while (assertCalls.length === 0 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 5))
+      }
+      expect(assertCalls).toHaveLength(1)
+      await bridge.handleInterrupt(SID, "user stop")
+      if (rejectAfter) fail(new Error("denied late"))
+      else release()
+      expect(await pendingOutcome).toEqual({ outcome: "cancelled" })
+      await turn.finish()
+      await bridge.disposeAll()
+    }
+  })
+
+  test("AcpProcess without onPermissionRequest fails closed with cancelled instead of auto-selecting", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-perm-"))
+    const outcomeFile = path.join(dir, "outcome.json")
+    try {
+      const bin = path.join(dir, "fake-agy.mjs")
+      fs.writeFileSync(
+        bin,
+        `import fs from "node:fs"
+import readline from "node:readline"
+const rl = readline.createInterface({ input: process.stdin })
+const send = (o) => process.stdout.write(JSON.stringify(o) + "\\n")
+let promptId = null
+rl.on("line", (line) => {
+  const m = JSON.parse(line)
+  if (m.method === undefined && m.id === 901) {
+    fs.writeFileSync(${JSON.stringify(outcomeFile)}, JSON.stringify(m.result?.outcome ?? null))
+    send({ jsonrpc: "2.0", id: promptId, result: { stopReason: "end_turn" } })
+    return
+  }
+  if (m.method === "session/new") return send({ jsonrpc: "2.0", id: m.id, result: { sessionId: "acp-1" } })
+  if (m.method === "session/prompt") {
+    promptId = m.id
+    return send({
+      jsonrpc: "2.0",
+      id: 901,
+      method: "session/request_permission",
+      params: {
+        sessionId: "acp-1",
+        toolCall: { toolCallId: "tc-1", name: "run_command", kind: "execute" },
+        options: [
+          { optionId: "opt-allow", kind: "allow_once" },
+          { optionId: "opt-reject", kind: "reject_once" },
+        ],
+      },
+    })
+  }
+  send({ jsonrpc: "2.0", id: m.id, result: {} })
+})
+`,
+      )
+      const launcher = path.join(dir, "fake-agy")
+      fs.writeFileSync(launcher, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(bin)}\n`, { mode: 0o755 })
+      const proc = new AcpProcess({ cwd: dir, binaryPath: launcher })
+      try {
+        await proc.initialize()
+        const sess = await proc.newSession({ cwd: dir, mcpServers: [] })
+        await proc.prompt(String(sess.sessionId), [{ type: "text", text: "go" }])
+        expect(JSON.parse(fs.readFileSync(outcomeFile, "utf8"))).toEqual({ outcome: "cancelled" })
+      } finally {
+        await proc.dispose()
+      }
     } finally {
       fs.rmSync(dir, { recursive: true, force: true })
     }

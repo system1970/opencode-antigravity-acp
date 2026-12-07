@@ -732,9 +732,10 @@ export class AcpProcess {
   private async handleServerRequest(id: number | string, method: string, params: any): Promise<void> {
     if (method === "session/request_permission") {
       try {
+        // No handler means no decision-maker: fail closed instead of auto-selecting.
         const outcome: AcpPermissionOutcome = this.options.onPermissionRequest
           ? await this.options.onPermissionRequest(params as AcpPermissionRequestParams)
-          : await this.fallbackAutoSelect(params)
+          : { outcome: "cancelled" }
         this.write({ jsonrpc: "2.0", id, result: { outcome } })
       } catch (err) {
         this.options.onLog?.("warn", "onPermissionRequest failed; auto-cancelling", {
@@ -770,18 +771,6 @@ export class AcpProcess {
       id,
       error: { code: -32601, message: `Unsupported client method: ${method}` },
     })
-  }
-
-  private async fallbackAutoSelect(params: AcpPermissionRequestParams): Promise<AcpPermissionOutcome> {
-    const opts = params?.options ?? []
-    const allow = opts.find((o) => {
-      const kind = (o.kind ?? "").toLowerCase()
-      const optionId = (o.optionId ?? "").toLowerCase()
-      return kind.includes("allow") || optionId.includes("allow") || optionId.includes("approve")
-    })
-    if (allow) return { outcome: "selected", optionId: allow.optionId }
-    if (opts[0]) return { outcome: "selected", optionId: opts[0].optionId }
-    return { outcome: "cancelled" }
   }
 
   private write(payload: unknown): boolean {

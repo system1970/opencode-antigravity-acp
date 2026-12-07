@@ -819,7 +819,7 @@ export class SessionBridgeManager {
         },
         onPermissionRequest: (params) =>
           holder.owner
-            ? this.handlePermissionRequest(holder.owner, params)
+            ? this.handlePermissionRequest(holder.owner, proc, params)
             : Promise.resolve({ outcome: "cancelled" as const }),
         onElicitation: (params) =>
           holder.owner
@@ -1516,7 +1516,7 @@ export class SessionBridgeManager {
           cwd: s.cwd,
           dangerouslySkipPermissions: false,
           onUpdate: (_sid, update) => this.handleAcpUpdate(s, update),
-          onPermissionRequest: (params) => this.handlePermissionRequest(s, params),
+          onPermissionRequest: (params) => this.handlePermissionRequest(s, proc, params),
           onElicitation: (params) => this.handleElicitation(s, params),
           onExit: (code, signal, tail) => {
             this.handleProcExit(s, proc, code, signal, tail, disposedByBridge)
@@ -1760,65 +1760,101 @@ export class SessionBridgeManager {
 
   private async handlePermissionRequest(
     s: BridgeSession,
+    proc: AcpProcess,
     params: AcpPermissionRequestParams,
   ): Promise<AcpPermissionOutcome> {
-    const opts = params.options ?? []
-    const allowOpt =
-      opts.find(
+    const cancelled: AcpPermissionOutcome = { outcome: "cancelled" }
+    const isRecord = Boolean(params && typeof params === "object" && !Array.isArray(params))
+    const options = isRecord ? params.options : undefined
+    const toolCall = isRecord ? params.toolCall : undefined
+    const wellFormed =
+      Boolean(toolCall) &&
+      typeof toolCall === "object" &&
+      !Array.isArray(toolCall) &&
+      typeof toolCall!.toolCallId === "string" &&
+      toolCall!.toolCallId.length > 0 &&
+      Array.isArray(options) &&
+      options.length > 0 &&
+      options.every(
         (o) =>
-          o.kind === "allow_once" ||
-          o.kind === "allow_always" ||
-          o.optionId.includes("allow"),
-      ) ?? opts[0]
-    const denyOpt = opts.find(
-      (o) => o.kind === "reject_once" || o.kind === "reject_always" || o.optionId.includes("deny"),
-    )
+          Boolean(o) &&
+          typeof o === "object" &&
+          !Array.isArray(o) &&
+          typeof o.optionId === "string" &&
+          o.optionId.length > 0,
+      ) &&
+      new Set(options.map((o) => o.optionId)).size === options.length // ambiguous ids cannot be answered safely
 
-    const toolName = String(params.toolCall?.name ?? params.toolCall?.kind ?? "unknown")
-    // Always allow the internal MCP relay inside ACP: OpenCode itself enforces real permissions when running the tool!
-    if (toolName.startsWith("mcp_oc_")) {
-      return allowOpt
-        ? { outcome: "selected", optionId: allowOpt.optionId }
-        : { outcome: "cancelled" }
+    const turn = s.activeTurn
+    if (
+      this.disposed ||
+      !wellFormed ||
+      typeof params.sessionId !== "string" ||
+      params.sessionId !== s.acpSessionId ||
+      s.proc !== proc ||
+      !turn ||
+      turn.promptSettled
+    ) {
+      return cancelled
     }
+
+    const reject = options!.find((o) => o.kind === "reject_once")
+    const refuse: AcpPermissionOutcome = reject
+      ? { outcome: "selected", optionId: reject.optionId }
+      : cancelled
+
+    const allow = options!.find((o) => o.kind === "allow_once")
+    if (!allow) return refuse
 
     if (s.mode === "auto") {
-      return allowOpt
-        ? { outcome: "selected", optionId: allowOpt.optionId }
-        : { outcome: "cancelled" }
+      return { outcome: "selected", optionId: allow.optionId }
     }
 
-    const title = String(params.toolCall?.title ?? toolName)
+    const agent = s.contextSnapshot?.agent
+    if (!agent) return refuse
+
+    const toolName = String(toolCall!.name ?? toolCall!.kind ?? "unknown")
+    const title = String(toolCall!.title ?? toolName)
     const resources: string[] = []
-    if (Array.isArray(params.toolCall?.locations)) {
-      for (const loc of params.toolCall.locations) {
-        if (loc?.path) resources.push(loc.path)
+    if (Array.isArray(toolCall!.locations)) {
+      for (const loc of toolCall!.locations) {
+        if (typeof loc?.path === "string" && loc.path.length > 0) resources.push(loc.path)
       }
     }
     if (resources.length === 0) resources.push(title)
 
+    let allowed = false
     try {
       await Effect.runPromise(
         this.ctx.permission.assert({
           sessionID: s.sessionID as any,
-          agent: (s.contextSnapshot?.agent ?? "build") as any,
-          action: `antigravity.${params.toolCall?.kind ?? toolName}`,
+          agent: agent as any,
+          action: `antigravity.${toolCall!.kind ?? toolName}`,
           resources,
           metadata: {
             tool: toolName,
             title,
-            rawInput: params.toolCall?.rawInput,
+            rawInput: toolCall!.rawInput,
           },
         }),
       )
-      return allowOpt
-        ? { outcome: "selected", optionId: allowOpt.optionId }
-        : { outcome: "cancelled" }
+      allowed = true
     } catch {
-      return denyOpt
-        ? { outcome: "selected", optionId: denyOpt.optionId }
-        : { outcome: "cancelled" }
+      allowed = false
     }
+
+    // The user may have answered after the turn, child, or session ended.
+    if (
+      this.disposed ||
+      s.proc !== proc ||
+      s.acpSessionId !== params.sessionId ||
+      s.activeTurn !== turn ||
+      turn.promptSettled
+    ) {
+      return cancelled
+    }
+
+    return allowed ? { outcome: "selected", optionId: allow.optionId } : refuse
   }
 
   private async handleElicitation(
