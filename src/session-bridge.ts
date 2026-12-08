@@ -85,6 +85,15 @@ const NATIVE_SHADOWED_TOOLS = new Set([
   OPENCODE_QUESTION_TOOL,
 ])
 
+function isOpenCodeRelayTool(name: string, input: unknown): boolean {
+  return name.startsWith("mcp_oc_") ||
+    (name === "call_mcp_tool" &&
+      typeof input === "object" &&
+      input !== null &&
+      "ServerName" in input &&
+      input.ServerName === "oc")
+}
+
 export interface SessionContextSnapshot {
   readonly systemText: string
   readonly agent: string
@@ -1776,7 +1785,7 @@ export class SessionBridgeManager {
 
     const toolName = String(params.toolCall?.name ?? params.toolCall?.kind ?? "unknown")
     // Always allow the internal MCP relay inside ACP: OpenCode itself enforces real permissions when running the tool!
-    if (toolName.startsWith("mcp_oc_")) {
+    if (s.codeModeEnabled && isOpenCodeRelayTool(toolName, params.toolCall?.rawInput)) {
       return allowOpt
         ? { outcome: "selected", optionId: allowOpt.optionId }
         : { outcome: "cancelled" }
@@ -2308,7 +2317,7 @@ export class SessionBridgeManager {
       if (displayName === undefined) {
         const name = String(update.name ?? update.kind ?? "tool")
         // Relayed MCP calls already have their own OpenCode tool parts.
-        if (name.startsWith("mcp_oc_")) {
+        if (s.codeModeEnabled && isOpenCodeRelayTool(name, update.rawInput ?? update.args)) {
           turn.relayedUpdateIds.add(callId)
           return
         }
