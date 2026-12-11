@@ -185,7 +185,9 @@ function mergeAdjacentTextParts(parts: any[]): any[] {
       part?.type === "text" &&
       prev?.type === "text" &&
       !part.providerMetadata &&
-      !prev.providerMetadata
+      !prev.providerMetadata &&
+      !isSummaryPart(part) &&
+      !isSummaryPart(prev)
     ) {
       out[out.length - 1] = {
         ...prev,
@@ -567,13 +569,46 @@ export function hasUnseenNonAcpAssistantHistory(prompt: LanguageModelV3Prompt): 
 export const TEXT_ONLY_HANDOFF_HEADER =
   "Historical conversation context (plain text only; not a new request; native tool/reasoning state is not replayed):"
 
+/** Character budget for the plain-text history handed to a fresh ACP session. */
+export const TEXT_ONLY_HANDOFF_MAX_CHARS = 16_000
+
+/** Character budget reserved for the latest OpenCode compaction summary. */
+export const TEXT_ONLY_HANDOFF_SUMMARY_CAP = 24_000
+
+/** Character budget reserved for the recent tool-activity digest. */
+export const TEXT_ONLY_HANDOFF_TOOL_DIGEST_CAP = 8_000
+
 /** Appended when a single over-budget history line must be cut to fit. */
 const HANDOFF_TRUNCATION_MARKER = "\n... [truncated]"
 
-function extractHistoryText(msg: LanguageModelV3Prompt[number]): string {
+const SUMMARY_PREFIX = "[Prior conversation summary]"
+const SUMMARY_BLOCK_HEADER =
+  "[Earlier conversation summary — state at compaction time; later messages may supersede it]"
+const TOOL_DIGEST_HEADER = "[Recent tool activity — evidence digest, truncated]"
+const TOOL_DIGEST_MAX_ENTRIES = 12
+
+function isSummaryPart(part: any): boolean {
+  if (!part || typeof part !== "object") return false
+  if (part.type === "compaction") return true
+  if (part.type !== "text" || typeof part.text !== "string") return false
+  const trimmed = part.text.trimStart()
+  return (
+    trimmed.startsWith(`${SUMMARY_PREFIX}\n`) ||
+    trimmed.startsWith(`${SUMMARY_PREFIX}\r\n`)
+  )
+}
+
+function summaryBody(text: string): string {
+  const trimmed = text.trimStart()
+  if (!trimmed.startsWith(SUMMARY_PREFIX)) return trimmed
+  return trimmed.slice(SUMMARY_PREFIX.length).trimStart()
+}
+
+function extractHistoryText(msg: LanguageModelV3Prompt[number], dropSummary = false): string {
   const chunks: string[] = []
   for (const part of msg.content) {
     if (!part || typeof part !== "object") continue
+    if (dropSummary && isSummaryPart(part)) continue
     if (part.type === "text" && typeof (part as any).text === "string" && (part as any).text.trim()) {
       chunks.push((part as any).text.trim())
     }
@@ -584,18 +619,168 @@ function extractHistoryText(msg: LanguageModelV3Prompt[number]): string {
 }
 
 /**
+ * Fits a pinned section (`header\nbody`) within `maxSectionBudget` (which
+ * includes the 2-char section framing overhead used by the handoff builder).
+ * Returns undefined if the budget cannot fit the header plus a truncated body.
+ */
+function fitPinnedBlock(
+  header: string,
+  body: string,
+  maxSectionBudget: number,
+): string | undefined {
+  const maxBlockLen = maxSectionBudget - 2
+  const prefix = `${header}\n`
+  if (maxBlockLen < prefix.length + 1) return undefined
+  const full = `${prefix}${body}`
+  if (full.length <= maxBlockLen) return full
+  const availableBody = maxBlockLen - prefix.length - HANDOFF_TRUNCATION_MARKER.length
+  if (availableBody <= 0) return undefined
+  return `${prefix}${body.slice(0, availableBody)}${HANDOFF_TRUNCATION_MARKER}`
+}
+
+/**
+ * Extracts the body of the last OpenCode compaction summary so it can be pinned
+ * outside the newest-first trim. Without pinning, the summary is the oldest
+ * line and the first thing dropped once recent text exceeds the budget.
+ */
+function extractLatestSummaryBody(priorMsgs: readonly any[]): string | undefined {
+  let latest: string | undefined
+  for (const msg of priorMsgs) {
+    if (!msg || !Array.isArray(msg.content)) continue
+    for (const part of msg.content) {
+      if (!isSummaryPart(part)) continue
+      const text = typeof part.text === "string" ? part.text : ""
+      const body = summaryBody(text)
+      if (body) latest = body
+    }
+  }
+  return latest
+}
+
+function oneLine(value: string, maxLen: number): string {
+  const safe = stripUnsafeInternalLines(value)
+  const flat = safe.replace(/\s+/g, " ").trim()
+  return flat.length > maxLen ? `${flat.slice(0, maxLen)}…` : flat
+}
+
+function toolInputSummary(input: any): string {
+  if (!input || typeof input !== "object") return ""
+  for (const key of ["command", "filePath", "path", "filename", "pattern", "query", "url"]) {
+    const value = (input as any)[key]
+    if (typeof value === "string" && value.trim()) return oneLine(value, 160)
+  }
+  try {
+    return oneLine(JSON.stringify(input), 160)
+  } catch {
+    return ""
+  }
+}
+
+function toolOutputSummary(output: any): string {
+  if (output == null) return ""
+  if (typeof output === "string") return oneLine(output, 300)
+  if (typeof output === "object") {
+    const value = (output as any).value ?? (output as any).text ?? (output as any).output
+    if (typeof value === "string") return oneLine(value, 300)
+    const items = Array.isArray(value)
+      ? value
+      : Array.isArray((output as any).content)
+        ? (output as any).content
+        : undefined
+    if (items) {
+      const text = items
+        .map((item: any) => (item?.type === "text" ? String(item.text ?? "") : ""))
+        .join("\n")
+      if (text.trim()) return oneLine(text, 300)
+    }
+  }
+  try {
+    return oneLine(JSON.stringify(output), 300)
+  } catch {
+    return ""
+  }
+}
+
+interface ToolDigestEntry {
+  call: string
+  output?: string
+  hasId: boolean
+}
+
+function collectToolDigestEntries(priorMsgs: readonly any[]): ToolDigestEntry[] {
+  const entries: ToolDigestEntry[] = []
+  const byId = new Map<string, number>()
+  for (const msg of priorMsgs) {
+    if (!msg || !Array.isArray(msg.content)) continue
+    for (const part of msg.content) {
+      if (!part || typeof part !== "object") continue
+      if (part.type === "tool-call") {
+        const name = String(part.toolName ?? part.name ?? "tool")
+        if (UNSAFE_INTERNAL_SIGNATURE.test(name)) continue
+        const input = toolInputSummary(part.input)
+        const line = input ? `- ${name}: ${input}` : `- ${name}`
+        if (UNSAFE_INTERNAL_SIGNATURE.test(line)) continue
+        const hasId = Boolean(part.toolCallId)
+        entries.push({ call: line, hasId })
+        if (hasId) byId.set(String(part.toolCallId), entries.length - 1)
+      } else if (part.type === "tool-result") {
+        const out = toolOutputSummary(part.output)
+        if (!out || UNSAFE_INTERNAL_SIGNATURE.test(out)) continue
+        if (part.toolCallId) {
+          const idx = byId.get(String(part.toolCallId))
+          if (idx !== undefined && entries[idx] && !entries[idx].output) {
+            entries[idx].output = out
+          }
+        } else if (entries.length > 0) {
+          const last = entries[entries.length - 1]
+          if (!last.hasId && !last.output) last.output = out
+        }
+      }
+    }
+  }
+  return entries
+}
+
+/**
+ * Formats a compact evidence digest of recent tool calls with truncated
+ * outputs within `maxSectionBudget` (including 2-char section framing).
+ * Drops oldest entries first so the most recent tool evidence survives.
+ */
+function formatToolDigest(
+  entries: readonly ToolDigestEntry[],
+  maxSectionBudget: number,
+): string | undefined {
+  if (entries.length === 0) return undefined
+  const maxBlockLen = maxSectionBudget - 2
+  const prefix = `${TOOL_DIGEST_HEADER}\n`
+  if (maxBlockLen < prefix.length + 1) return undefined
+
+  const recent = entries.slice(-TOOL_DIGEST_MAX_ENTRIES)
+  const entryLines = recent.map((entry) =>
+    entry.output ? `${entry.call}\n  → ${entry.output}` : entry.call,
+  )
+  const maxBodyLen = maxBlockLen - prefix.length
+  while (entryLines.length > 1 && entryLines.join("\n").length > maxBodyLen) {
+    entryLines.shift()
+  }
+  return fitPinnedBlock(TOOL_DIGEST_HEADER, entryLines.join("\n"), maxSectionBudget)
+}
+
+/**
  * T3-Code-style `create_with_handoff` prompt builder (v0.2.0).
- * Plain-text-only handoff: ONLY `[Historical user]` / `[Historical assistant]`
- * text turns (capped at `maxChars`, default 16,000), dropping all reasoning,
- * tool calls, tool results, schemas, todos, and approvals — followed by the
- * latest raw user prompt + attachments. Zero `<workspace_tools_bridge>`,
- * zero OpenCode system prompt, zero tool schema injection.
+ * Plain-text-only handoff: pins the latest compaction summary and a compact
+ * recent tool-activity digest (proportionally bounded inside `maxChars`,
+ * default 16,000), followed by newest-first `[Historical user]` /
+ * `[Historical assistant]` text turns, then the latest raw user prompt +
+ * attachments. Drops native tool replay, reasoning, schemas, todos, approvals,
+ * and historical attachments. Zero `<workspace_tools_bridge>`, zero OpenCode
+ * system prompt, zero tool schema injection.
  */
 export function buildTextOnlyHandoffPromptBlocks(
   prompt: LanguageModelV3Prompt,
   options?: { readonly maxChars?: number },
 ): AcpContentBlock[] {
-  const maxChars = options?.maxChars ?? 16_000
+  const maxChars = options?.maxChars ?? TEXT_ONLY_HANDOFF_MAX_CHARS
   const nonSystem = prompt.filter((m) => m.role !== "system")
   if (nonSystem.length === 0) {
     return [{ type: "text", text: "Continue." }]
@@ -613,18 +798,50 @@ export function buildTextOnlyHandoffPromptBlocks(
     // Local plugin status/cooldown notices are harness output, not conversation
     // history — never send them upstream as `[Historical assistant]` lines.
     if (isLocalStatusMessage(msg as any)) continue
-    const text = extractHistoryText(msg)
+    const text = extractHistoryText(msg, true)
     if (!text) continue
     lines.push(msg.role === "user" ? `[Historical user]: ${text}` : `[Historical assistant]: ${text}`)
   }
 
-  // Newest-first budget: drop oldest lines first so the most recent context survives.
-  // The header line is framing overhead reserved up front (the "\n\n"
-  // separators and trailing newline are already counted by the +2 per line
-  // below), so the entire historical block (excluding the latest user prompt)
-  // never exceeds maxChars. The truncation marker length is reserved too.
+  // Pin the compaction summary and a short tool digest ahead of the rolling
+  // window, proportionally capped inside `maxChars` so the total historical
+  // block never exceeds `maxChars` and recent turns keep a guaranteed floor.
   const framingOverhead = TEXT_ONLY_HANDOFF_HEADER.length
-  const budget = Math.max(0, maxChars - framingOverhead)
+  const available = Math.max(0, maxChars - framingOverhead)
+  const recentFloor = lines.length > 0 ? Math.floor(available * 0.4) : 0
+  const pinnedBudget = Math.max(0, available - recentFloor)
+
+  const summaryRaw = extractLatestSummaryBody(priorMsgs)
+  const digestEntries = collectToolDigestEntries(priorMsgs)
+
+  const digestReserve =
+    digestEntries.length > 0
+      ? Math.min(TEXT_ONLY_HANDOFF_TOOL_DIGEST_CAP, Math.floor(pinnedBudget * 0.25))
+      : 0
+  const summaryBudget = Math.min(
+    TEXT_ONLY_HANDOFF_SUMMARY_CAP,
+    Math.max(0, pinnedBudget - digestReserve),
+  )
+  const summary = summaryRaw
+    ? fitPinnedBlock(SUMMARY_BLOCK_HEADER, summaryRaw, summaryBudget)
+    : undefined
+  const summaryUsed = summary ? summary.length + 2 : 0
+
+  const digestBudget = Math.min(
+    TEXT_ONLY_HANDOFF_TOOL_DIGEST_CAP,
+    Math.max(0, pinnedBudget - summaryUsed),
+  )
+  const digest = formatToolDigest(digestEntries, digestBudget)
+
+  const pinned = [summary, digest].filter((block): block is string => Boolean(block))
+  const pinnedOverhead = pinned.reduce((sum, block) => sum + block.length + 2, 0)
+
+  // Newest-first budget: drop oldest lines first so the most recent context survives.
+  // The header line and pinned blocks are framing overhead reserved up front
+  // (the "\n\n" separators and trailing newline are already counted by the +2
+  // per line below), so the whole historical block (excluding the latest user
+  // prompt) never exceeds maxChars. The truncation marker length is reserved too.
+  const budget = Math.max(0, available - pinnedOverhead)
   let total = lines.reduce((sum, l) => sum + l.length + 2, 0)
   while (lines.length > 1 && total > budget) {
     const dropped = lines.shift()!
@@ -639,10 +856,12 @@ export function buildTextOnlyHandoffPromptBlocks(
   }
 
   const blocks: AcpContentBlock[] = []
-  if (lines.length > 0) {
+  const sections = [...pinned]
+  if (lines.length > 0) sections.push(lines.join("\n\n"))
+  if (sections.length > 0) {
     blocks.push({
       type: "text",
-      text: `${TEXT_ONLY_HANDOFF_HEADER}\n${lines.join("\n\n")}\n`,
+      text: `${TEXT_ONLY_HANDOFF_HEADER}\n${sections.join("\n\n")}\n`,
     })
   }
 

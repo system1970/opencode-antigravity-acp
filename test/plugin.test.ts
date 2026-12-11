@@ -884,6 +884,100 @@ describe("History sanitizer & cross-model context handoff", () => {
     expect((capped[capped.length - 1] as any).text).toBe("continue in ACP now")
   })
 
+  test("buildTextOnlyHandoffPromptBlocks pins compaction summary and tool digest within maxChars", () => {
+    const toolMsgs: any[] = []
+    for (let i = 0; i < 12; i++) {
+      toolMsgs.push(
+        {
+          role: "assistant",
+          content: [
+            {
+              type: "tool-call",
+              toolCallId: `t${i}`,
+              toolName: "bash",
+              input: { command: `cmd-${i} ` + "a".repeat(120) },
+            },
+          ],
+        },
+        {
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: `t${i}`,
+              output: { type: "text", value: `out-${i} ` + "b".repeat(280) },
+            },
+          ],
+        },
+      )
+    }
+    const blocks = buildTextOnlyHandoffPromptBlocks(
+      [
+        {
+          role: "user",
+          content: [{ type: "text", text: "[Prior conversation summary]\nPINNED_SUMMARY\n" + "s".repeat(30_000) }],
+        },
+        ...toolMsgs,
+        ...Array.from({ length: 20 }, (_, i) => ({
+          role: i % 2 === 0 ? "user" : "assistant",
+          content: [{ type: "text", text: `turn-${i} ` + "z".repeat(1200) }],
+        })),
+        { role: "user", content: [{ type: "text", text: "latest prompt" }] },
+      ] as any,
+      { maxChars: 16_000 },
+    )
+    const head = (blocks[0] as any).text as string
+    expect(head.length).toBeLessThanOrEqual(16_000)
+    expect(head).toContain("PINNED_SUMMARY")
+    expect(head).not.toContain("[Historical user]: [Prior conversation summary]")
+    expect(head).toContain("cmd-11")
+    expect(head).toContain("out-11")
+    expect(head).toContain("turn-19")
+    expect((blocks[blocks.length - 1] as any).text).toBe("latest prompt")
+
+    // sanitizeForAcpModel preserves summary boundaries across adjacent text parts
+    const messages: any[] = [
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "before-compaction" },
+          { type: "compaction", text: "KEEP_ME_SUMMARY" },
+          { type: "text", text: "after-compaction" },
+        ],
+      },
+      {
+        role: "assistant",
+        content: [{ type: "text", text: "[Prior conversation summary] mentioned inline in prose" }],
+      },
+      {
+        role: "assistant",
+        content: [
+          { type: "tool-call", toolCallId: "p1", toolName: "read", input: { filePath: "/a.ts" } },
+          { type: "tool-call", toolCallId: "p2", toolName: "read", input: { filePath: "/b.ts" } },
+          { type: "tool-call", toolCallId: "u1", toolName: "session_move", input: { target: "x" } },
+        ],
+      },
+      {
+        role: "tool",
+        content: [
+          { type: "tool-result", toolCallId: "p_orphan", output: { type: "text", value: "ORPHAN_OUT" } },
+          { type: "tool-result", toolCallId: "p1", output: { type: "text", value: "safe\ntools.opencode.secret()\nok" } },
+        ],
+      },
+      { role: "user", content: [{ type: "text", text: "go" }] },
+    ]
+    sanitizeForAcpModel(messages)
+    const out = (buildTextOnlyHandoffPromptBlocks(messages)[0] as any).text as string
+    expect(out).toContain("KEEP_ME_SUMMARY")
+    expect(out).toContain("before-compaction")
+    expect(out).toContain("after-compaction")
+    expect(out).toContain("mentioned inline in prose")
+    expect(out).toContain("- read: /a.ts\n  → safe ok")
+    expect(out).not.toContain("ORPHAN_OUT")
+    expect(out).not.toContain("session_move")
+    expect(out).not.toContain("tools.opencode.")
+  })
+
   test("hasUnseenNonAcpAssistantHistory only fires after a model switch", () => {
     // Normal ACP-to-ACP flow: no handoff.
     expect(
