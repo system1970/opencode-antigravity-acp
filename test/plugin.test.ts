@@ -37,6 +37,7 @@ import { elicitationToQuestions, parseQuestionToolAnswers } from "../src/questio
 import {
   SessionBridgeManager,
   quotaBucketForModel,
+  resolveDefaultCodeMode,
   resetSharedCatalogForTests,
 } from "../src/session-bridge.js"
 
@@ -45,6 +46,7 @@ const bridgeEnv = [
   "ANTIGRAVITY_ACP_DEBUG_TOOLS",
   "ANTIGRAVITY_ACP_DEBUG_TOOLS_FILE",
   "ANTIGRAVITY_ACP_PREAMBLE",
+  "ANTIGRAVITY_ACP_CODE_MODE",
 ] as const
 let previousBridgeEnv: (string | undefined)[]
 beforeEach(() => {
@@ -60,9 +62,10 @@ afterEach(() => {
   }
 })
 
-function makeMockCtx(initialStorage?: Record<string, unknown>) {
+function makeMockCtx(initialStorage?: Record<string, unknown>, options?: Record<string, unknown>) {
   const store = new Map<string, unknown>(Object.entries(initialStorage ?? {}))
   return {
+    options: options ?? {},
     location: { directory: "/tmp/acp-test-dir" },
     storage: {
       get: (k: string) => Effect.succeed(store.get(k)),
@@ -3613,5 +3616,74 @@ rl.on("line", (line) => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true })
     }
+  })
+})
+
+describe("Default tool bridge (Code Mode vs Pure ACP)", () => {
+  test("resolveDefaultCodeMode: env wins, then the codeMode option, then Code Mode", () => {
+    expect(resolveDefaultCodeMode(undefined, {})).toBe(true)
+    expect(resolveDefaultCodeMode({}, {})).toBe(true)
+    expect(resolveDefaultCodeMode({ codeMode: false }, {})).toBe(false)
+    expect(resolveDefaultCodeMode({ codeMode: "off" }, {})).toBe(false)
+    expect(resolveDefaultCodeMode({ codeMode: "bogus" }, {})).toBe(true)
+    expect(resolveDefaultCodeMode({}, { ANTIGRAVITY_ACP_CODE_MODE: "off" })).toBe(false)
+    expect(resolveDefaultCodeMode({}, { ANTIGRAVITY_ACP_CODE_MODE: " OFF " })).toBe(false)
+    expect(resolveDefaultCodeMode({ codeMode: false }, { ANTIGRAVITY_ACP_CODE_MODE: "on" })).toBe(true)
+    expect(resolveDefaultCodeMode({ codeMode: false }, { ANTIGRAVITY_ACP_CODE_MODE: "bogus" })).toBe(false)
+  })
+
+  test("new sessions start in Pure ACP when ANTIGRAVITY_ACP_CODE_MODE=off", async () => {
+    process.env.ANTIGRAVITY_ACP_CODE_MODE = "off"
+    const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir")
+    expect(bridge.getState("env-off").codeModeEnabled).toBe(false)
+    await bridge.disposeAll()
+  })
+
+  test("codeMode: false plugin option opens the first ACP session with no bridged MCP servers", async () => {
+    const newSessionCalls: any[] = []
+    const makeFakeProc = () => {
+      const state = { disposed: false, closed: false }
+      return {
+        get disposed() {
+          return state.disposed
+        },
+        get isClosed() {
+          return state.closed
+        },
+        initialize: async () => ({}),
+        authenticate: async () => ({}),
+        newSession: async (params: any) => {
+          newSessionCalls.push(params)
+          return { sessionId: `acp-pure-${newSessionCalls.length}` }
+        },
+        resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
+        setModel: async () => {},
+        setMode: async () => {},
+        setConfigOption: async () => {},
+        closeSession: async () => {},
+        notifyCancel: () => {},
+        cancel: async () => {},
+        prompt: async () => ({ stopReason: "end_turn" }),
+        dispose: async () => {
+          state.disposed = true
+          state.closed = true
+        },
+      } as any
+    }
+    const bridge = new SessionBridgeManager(makeMockCtx(undefined, { codeMode: false }), "/tmp/acp-test-dir", undefined, {
+      createProc: () => makeFakeProc(),
+    })
+    expect(bridge.getState("ses-pure").codeModeEnabled).toBe(false)
+
+    await bridge.warmSession("ses-pure")
+    await waitFor(() => (bridge as any).getOrCreateSession("ses-pure").proc !== undefined)
+    expect(newSessionCalls).toHaveLength(1)
+    expect(newSessionCalls[0].mcpServers).toEqual([])
+    expect(bridge.getState("ses-pure").codeModeEnabled).toBe(false)
+
+    // The GUI toggle still switches per session.
+    const enabled = await bridge.setCodeMode("ses-pure", true)
+    expect(enabled.codeModeEnabled).toBe(true)
+    await bridge.disposeAll()
   })
 })

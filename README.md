@@ -110,6 +110,24 @@ After restarting the OpenCode service, press `Ctrl+R` in OpenCode Desktop (if al
 
 ---
 
+## Default tool bridge
+
+New sessions start in Code Mode. To start them in Pure ACP instead, set the `codeMode` plugin option:
+
+```jsonc
+{
+  "plugins": [
+    { "package": "opencode-antigravity-acp", "options": { "codeMode": false } }
+  ]
+}
+```
+
+Or set `ANTIGRAVITY_ACP_CODE_MODE=off` in the environment of the OpenCode service. The variable overrides the option. Restart the service after either change.
+
+The default applies before the first prompt, so no history handoff is needed. The `ACP` popover can still switch a single session.
+
+---
+
 ## Controls & Slash Commands
 
 When an **Antigravity (ACP)** model is active, an **`ACP`** pill appears above the composer:
@@ -122,6 +140,7 @@ When an **Antigravity (ACP)** model is active, an **`ACP`** pill appears above t
 - **Tool bridge:**
   - `+ Code Mode` *(default)* — Attaches only the single `oc` Code Mode MCP server *(reconnects automatically with conversation preserved; no tool schemas injected)*.
   - `Pure ACP` — `mcpServers: []`, zero bridged MCPs, 100% native `agy acp`.
+  - To start new sessions in Pure ACP (for example in the TUI, which has no popover), see [Default tool bridge](#default-tool-bridge).
 - **Actions & Slash commands:**
   - `/agy-reset` — Disposes and resets the active Antigravity ACP session for the current session (background command).
   - `/agy-reload` — Forces live model & reasoning-effort discovery from `agy acp` and reloads providers.
@@ -170,6 +189,7 @@ Set these in the environment of the process that loads the plugin.
 
 | Variable | Behavior |
 | :--- | :--- |
+| `ANTIGRAVITY_ACP_CODE_MODE` | `off` starts new sessions in Pure ACP, `on` in Code Mode. Overrides the `codeMode` plugin option. See [Default tool bridge](#default-tool-bridge). |
 | `ANTIGRAVITY_ACP_NATIVE_TOOLS` | On by default; `off` restores `acp_<name>` and raw inputs. |
 | `ANTIGRAVITY_ACP_PREAMBLE` | `off` disables the preamble, even if a file is configured. Otherwise a populated file is required. |
 | `ANTIGRAVITY_ACP_PREAMBLE_FILE` | Overrides `~/.config/opencode/antigravity-acp-preamble.md`. |

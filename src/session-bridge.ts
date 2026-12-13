@@ -442,6 +442,25 @@ function extractToolContentText(update: AcpSessionUpdate): unknown {
   return { status: update.status ?? "completed", title: update.title }
 }
 
+/**
+ * Default tool bridge for new sessions: `ANTIGRAVITY_ACP_CODE_MODE=off|on`
+ * wins, then the `codeMode` plugin option, then Code Mode.
+ */
+export function resolveDefaultCodeMode(
+  options: Readonly<Record<string, unknown>> | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  const parse = (value: unknown): boolean | undefined => {
+    if (typeof value === "boolean") return value
+    if (typeof value !== "string") return undefined
+    const v = value.trim().toLowerCase()
+    if (v === "off" || v === "false" || v === "0") return false
+    if (v === "on" || v === "true" || v === "1") return true
+    return undefined
+  }
+  return parse(env.ANTIGRAVITY_ACP_CODE_MODE) ?? parse(options?.codeMode) ?? true
+}
+
 export class SessionBridgeManager {
   readonly mcpRelay: McpRelayServer
   private sessions = new Map<string, BridgeSession>()
@@ -465,6 +484,7 @@ export class SessionBridgeManager {
    */
   private warmedIdleSessions: string[] = []
   private readonly readPreamble: typeof readAcpPreamble
+  private readonly defaultCodeModeEnabled: boolean
 
   constructor(
     private readonly ctx: Plugin.Context,
@@ -476,6 +496,7 @@ export class SessionBridgeManager {
       /** Injectable proc factory for tests; defaults to real `AcpProcess`. */
       readonly createProc?: (options: AcpProcessOptions) => AcpProcess
       readonly readPreamble?: typeof readAcpPreamble
+      readonly defaultCodeModeEnabled?: boolean
     },
   ) {
     this.onStateChanged = onStateChanged
@@ -483,6 +504,7 @@ export class SessionBridgeManager {
     this.discoverModelsFn = options?.discoverModels ?? ((cwd) => discoverAcpModels(cwd))
     this.createProcFn = options?.createProc ?? ((opts) => new AcpProcess(opts))
     this.readPreamble = options?.readPreamble ?? readAcpPreamble
+    this.defaultCodeModeEnabled = options?.defaultCodeModeEnabled ?? resolveDefaultCodeMode(ctx.options)
     if (sharedCatalog && sharedCatalog.length > 0) {
       this.catalog = sharedCatalog
     }
@@ -703,7 +725,7 @@ export class SessionBridgeManager {
         sessionID,
         cwd: this.defaultCwd,
         mode: "auto",
-        codeModeEnabled: true,
+        codeModeEnabled: this.defaultCodeModeEnabled,
         lastError: null,
         startGeneration: 0,
       }
@@ -920,7 +942,7 @@ export class SessionBridgeManager {
     return {
       sessionID,
       mode: s?.mode ?? "auto",
-      codeModeEnabled: s?.codeModeEnabled ?? true,
+      codeModeEnabled: s?.codeModeEnabled ?? this.defaultCodeModeEnabled,
       starting: Boolean(s?.startLock),
       acpSessionId: s?.acpSessionId ?? null,
       connected: Boolean(s?.proc && !s.proc.isClosed && s.acpSessionId),
