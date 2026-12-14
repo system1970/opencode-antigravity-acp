@@ -175,6 +175,7 @@ Set these in the environment of the process that loads the plugin.
 | `ANTIGRAVITY_ACP_PREAMBLE_FILE` | Overrides `~/.config/opencode/antigravity-acp-preamble.md`. |
 | `ANTIGRAVITY_ACP_DEBUG_TOOLS` | Only `1` enables logging. |
 | `ANTIGRAVITY_ACP_DEBUG_TOOLS_FILE` | Overrides `antigravity-acp-toolcalls.jsonl` in the OS temporary directory. |
+| `ANTIGRAVITY_ACP_PRUNE_ENV` | Only `1` enables a minimal OS env allowlist for `agy acp` (drops unrelated secrets/tokens and sets `AGY_CLI_DISABLE_AUTO_UPDATE=true`). Forwards only the vars needed by the selected auth mode (`GEMINI_API_KEY` for `gemini-api-key`; `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION`, `GOOGLE_APPLICATION_CREDENTIALS` for `agent-platform`; none for `oauth-personal`/`oauth-business`). Set `ANTIGRAVITY_ACP_AUTH_METHOD=oauth-personal` to drop an ambient `GEMINI_API_KEY`. |
 
 ## Development
 

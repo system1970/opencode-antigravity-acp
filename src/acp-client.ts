@@ -456,9 +456,93 @@ const OAUTH_COLLIDING_ENV_KEYS = [
   "GOOGLE_APPLICATION_CREDENTIALS",
 ] as const
 
+// Minimal allowlists for opt-in pruned child environments (ANTIGRAVITY_ACP_PRUNE_ENV=1):
+// keeps only what `agy` needs to locate its home, binaries, and OS shell while dropping
+// inherited provider keys, tokens, ADC paths, and service sockets.
+const AGY_ENV_KEEP = /^(HOME|PATH|LANG|LANGUAGE|LC_[A-Z_]+)$/
+const AGY_ENV_KEEP_WIN32 =
+  /^(HOME|PATH|PATHEXT|COMSPEC|SYSTEMROOT|SYSTEMDRIVE|WINDIR|USERPROFILE|HOMEDRIVE|HOMEPATH|APPDATA|LOCALAPPDATA|PROGRAMDATA|TEMP|TMP|LANG|LANGUAGE|LC_[A-Z_]+)$/i
+
+function getEnvValue(
+  source: NodeJS.ProcessEnv,
+  name: string,
+  platform: NodeJS.Platform,
+): string | undefined {
+  if (platform !== "win32") return source[name]
+  const exact = source[name]
+  if (exact !== undefined) return exact
+  const upper = name.toUpperCase()
+  for (const [key, value] of Object.entries(source)) {
+    if (value !== undefined && key.toUpperCase() === upper) return value
+  }
+  return undefined
+}
+
+/**
+ * Builds a minimal allowlisted child environment for `agy acp`.
+ * On Windows, keys match case-insensitively and case variants are deduplicated
+ * (preferring the exact uppercase key) while preserving original spelling.
+ */
+export function buildAgyChildEnv(
+  parent: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): Record<string, string> {
+  const env: Record<string, string> = {}
+  if (platform !== "win32") {
+    for (const [key, value] of Object.entries(parent)) {
+      if (value !== undefined && AGY_ENV_KEEP.test(key)) env[key] = value
+    }
+    env.AGY_CLI_DISABLE_AUTO_UPDATE = "true"
+    return env
+  }
+  const seen = new Map<string, string>()
+  for (const [key, value] of Object.entries(parent)) {
+    if (value === undefined || !AGY_ENV_KEEP_WIN32.test(key)) continue
+    const upper = key.toUpperCase()
+    const prev = seen.get(upper)
+    if (prev !== undefined) {
+      // Windows env names are case-insensitive: keep one entry per name and prefer the exact uppercase key.
+      if (prev === upper || key !== upper) continue
+      delete env[prev]
+    }
+    seen.set(upper, key)
+    env[key] = value
+  }
+  env.AGY_CLI_DISABLE_AUTO_UPDATE = "true"
+  return env
+}
+
+const AUTH_METHOD_REQUIRED_ENV_KEYS: Readonly<Record<AcpAuthMethodId, readonly string[]>> = {
+  "oauth-personal": [],
+  "oauth-business": [],
+  "gemini-api-key": ["GEMINI_API_KEY"],
+  "agent-platform": [
+    "GOOGLE_CLOUD_PROJECT",
+    "GOOGLE_CLOUD_LOCATION",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+  ],
+}
+
+function resolveSpawnAuthMethod(
+  source: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+): AcpAuthMethodId {
+  const override = getEnvValue(source, "ANTIGRAVITY_ACP_AUTH_METHOD", platform)?.trim()
+  if (override && (KNOWN_AUTH_METHODS as readonly string[]).includes(override)) {
+    return override as AcpAuthMethodId
+  }
+  if (getEnvValue(source, "GEMINI_API_KEY", platform)?.trim()) return "gemini-api-key"
+  return "oauth-personal"
+}
+
 /**
  * Builds the child-process env for spawning `agy acp`.
- * When the effective auth method is an OAuth browser flow (`oauth-personal`
+ * When `ANTIGRAVITY_ACP_PRUNE_ENV=1`, returns a minimal allowlisted environment
+ * via `buildAgyChildEnv` plus only the variables required by the selected auth mode
+ * (`GEMINI_API_KEY` for `gemini-api-key`; `GOOGLE_CLOUD_PROJECT`,
+ * `GOOGLE_CLOUD_LOCATION`, and `GOOGLE_APPLICATION_CREDENTIALS` for `agent-platform`;
+ * none for `oauth-personal` / `oauth-business`).
+ * Otherwise, when the effective auth method is an OAuth browser flow (`oauth-personal`
  * or `oauth-business`), ambient `GEMINI_API_KEY` / `GOOGLE_API_KEY` /
  * `GOOGLE_APPLICATION_CREDENTIALS` are scrubbed so stray keys never collide
  * with the OAuth login. Kept when `gemini-api-key` or `agent-platform` is selected.
@@ -469,6 +553,15 @@ export function buildAgySpawnEnv(
   source: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
 ): Record<string, string | undefined> {
+  if (getEnvValue(source, "ANTIGRAVITY_ACP_PRUNE_ENV", platform) === "1") {
+    const env = buildAgyChildEnv(source, platform)
+    const method = resolveSpawnAuthMethod(source, platform)
+    for (const key of AUTH_METHOD_REQUIRED_ENV_KEYS[method]) {
+      const value = getEnvValue(source, key, platform)
+      if (value !== undefined) env[key] = value
+    }
+    return env
+  }
   const env: Record<string, string | undefined> = { ...source }
   const method = resolveAcpAuthMethod(source)
   if (method === "oauth-personal" || method === "oauth-business") {
