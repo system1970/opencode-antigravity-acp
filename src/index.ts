@@ -224,31 +224,48 @@ export default Plugin.define({
         )
       }
 
-      // Ensure Stop / Esc / failures / session deletion interrupt or dispose `agy acp` cleanly
+      // Ensure Stop / Esc / failures / session deletion interrupt or dispose `agy acp` cleanly.
+      // Catch rejections and defects per event so one failing handler never kills the subscription.
+      const logEventError = (evt: any, cause: unknown) =>
+        Effect.logWarning("Antigravity ACP event handler failed", {
+          eventType: typeof evt?.type === "string" ? evt.type : "unknown",
+          error: cause instanceof Error ? cause.message : String(cause),
+        })
       yield* Effect.forkScoped(
         ctx.event
           .subscribe({
             types: ["session.execution.interrupted", "session.execution.failed", "session.deleted"],
           })
           .pipe(
-            Stream.runForEach((evt: any) => {
-              const sid = evt?.data?.sessionID
-              if (typeof sid !== "string" || sid.length === 0 || !bridge.hasSession(sid)) {
-                return Effect.void
-              }
-              return Effect.promise(async () => {
-                if (evt.type === "session.deleted") {
-                  await bridge.deleteSession(sid)
-                  return
+            Stream.runForEach((evt: any) =>
+              Effect.suspend(() => {
+                const sid = evt?.data?.sessionID
+                if (typeof sid !== "string" || sid.length === 0) {
+                  return Effect.void
                 }
-                await bridge.handleInterrupt(
-                  sid,
-                  evt.type === "session.execution.interrupted"
-                    ? "Interrupted by user"
-                    : "Session execution failed",
-                )
-              })
-            }),
+                if (evt.type !== "session.deleted" && !bridge.hasSession(sid)) {
+                  return Effect.void
+                }
+                return Effect.tryPromise({
+                  try: async () => {
+                    if (evt.type === "session.deleted") {
+                      await bridge.deleteSession(sid)
+                      return
+                    }
+                    await bridge.handleInterrupt(
+                      sid,
+                      evt.type === "session.execution.interrupted"
+                        ? "Interrupted by user"
+                        : "Session execution failed",
+                    )
+                  },
+                  catch: (err) => err,
+                })
+              }).pipe(
+                Effect.catch((err) => logEventError(evt, err)),
+                Effect.catchDefect((defect) => logEventError(evt, defect)),
+              ),
+            ),
             Effect.catch(() => Effect.void),
           ),
       )

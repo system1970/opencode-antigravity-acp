@@ -1034,12 +1034,35 @@ export class SessionBridgeManager {
   }
 
   async deleteSession(sessionID: string): Promise<void> {
-    await this.resetSession(sessionID)
-    const s = this.sessions.get(sessionID)
-    if (s && !s.activeTurn && !s.startLock) {
-      this.sessions.delete(sessionID)
+    if (this.sessions.has(sessionID)) {
+      await this.resetSession(sessionID)
+      const s = this.sessions.get(sessionID)
+      if (s && !s.activeTurn && !s.startLock) {
+        this.sessions.delete(sessionID)
+      }
+      this.notifyChanged(sessionID)
+      return
     }
-    this.notifyChanged(sessionID)
+    // Cold session (never opened in this process, e.g. deleted after restart):
+    // propagate storage errors so callers can log them instead of silently swallowing.
+    const stored = await Effect.runPromise(
+      this.ctx.storage.get(`${STORAGE_KEY_PREFIX}${sessionID}`),
+    )
+    if (typeof stored === "string" && stored.length > 0) {
+      let firstErr: unknown
+      for (const key of [
+        `${STORAGE_KEY_PREFIX}${sessionID}`,
+        `${PREAMBLE_STORAGE_KEY_PREFIX}${sessionID}`,
+      ]) {
+        try {
+          await Effect.runPromise(this.ctx.storage.remove(key))
+        } catch (err) {
+          firstErr ??= err
+        }
+      }
+      if (firstErr !== undefined) throw firstErr
+      this.notifyChanged(sessionID)
+    }
   }
 
   /**
