@@ -16,6 +16,7 @@ import {
   hasLiveModelCatalog,
   isStructuredQuotaError,
   resolveAcpModelTarget,
+  resolveIdleTimeoutMs,
   type AcpDiscoveredModel,
   type AcpElicitationRequestParams,
   type AcpElicitationResponse,
@@ -197,6 +198,14 @@ interface BridgeSession {
    * session instead of reusing a stale 0-tool id.
    */
   acpToolsSignature?: string
+  /** Idle child reaper timer (cleared on work/exit/dispose; reaps child while keeping stored session ID). */
+  idleTimer?: ReturnType<typeof setTimeout>
+  /** In-flight setMode RPC count so the idle reaper never stops a child mid-mode-change. */
+  modeSetPending?: number
+  /** In-flight primary requests awaiting teardown/setup so auxiliary requests fail fast instead of racing. */
+  primaryPending?: number
+  /** Relayed call IDs dispatched by turns that ended before results arrived (bounded, cleared on fresh user input). */
+  abandonedCallIds?: Set<string>
 }
 
 interface WarmSpare {
@@ -259,6 +268,26 @@ const COOLDOWN_BUCKETS: readonly CooldownBucket[] = ["global", "claude-gpt", "ge
  * proc. If it hangs, the proc is torn down so the replacement starts clean.
  */
 const SETTLING_PROMPT_TIMEOUT_MS = 2000
+
+const ABANDONED_CALL_TEXT =
+  "The Antigravity turn that asked for this tool had already ended, so its result was not sent. Send a new message to continue."
+const MAX_ABANDONED_CALL_IDS = 32
+
+// A primary request that only carries the result of a call whose turn had already ended: a real tool-result
+// for one of `ids` and no user message after the first message naming an id. Any later user message is fresh input.
+function isAbandonedContinuation(
+  prompt: LanguageModelV3CallOptions["prompt"],
+  ids: ReadonlySet<string>,
+): boolean {
+  if (ids.size === 0 || extractToolResultsFromPrompt(prompt, ids).size === 0) return false
+  const msgs = prompt.filter((m) => m.role !== "system")
+  const first = msgs.findIndex(
+    (m) =>
+      (m.role === "assistant" || m.role === "tool") &&
+      m.content.some((p) => (p.type === "tool-call" || p.type === "tool-result") && ids.has(p.toolCallId)),
+  )
+  return first >= 0 && !msgs.slice(first + 1).some((m) => m.role === "user")
+}
 
 /**
  * Maps a model ID to its upstream quota pool. Claude & GPT models share one
@@ -465,6 +494,7 @@ export class SessionBridgeManager {
    */
   private warmedIdleSessions: string[] = []
   private readonly readPreamble: typeof readAcpPreamble
+  private readonly idleTimeoutMs: number
 
   constructor(
     private readonly ctx: Plugin.Context,
@@ -494,6 +524,8 @@ export class SessionBridgeManager {
       callTool: (sessionID, toolName, args, signal) =>
         this.handleIncomingMcpCall(sessionID, toolName, args, signal),
     })
+    const rawOpts = (ctx as { options?: Record<string, unknown> } | undefined)?.options
+    this.idleTimeoutMs = resolveIdleTimeoutMs(rawOpts?.idleTimeoutMs)
   }
 
   async start(): Promise<void> {
@@ -710,6 +742,67 @@ export class SessionBridgeManager {
       this.sessions.set(sessionID, s)
     }
     return s
+  }
+
+  private clearIdleTimer(s: BridgeSession): void {
+    if (s.idleTimer) {
+      clearTimeout(s.idleTimer)
+      s.idleTimer = undefined
+    }
+  }
+
+  private isIdleForReap(s: BridgeSession, proc: AcpProcess): boolean {
+    return (
+      !this.disposed &&
+      s.proc === proc &&
+      !proc.isClosed &&
+      !s.activeTurn &&
+      !s.startLock &&
+      !s.resetLock &&
+      (s.foregroundCount ?? 0) === 0 &&
+      (s.primaryPending ?? 0) === 0 &&
+      (s.modeSetPending ?? 0) === 0 &&
+      !proc.hasPendingServerRequests
+    )
+  }
+
+  private scheduleIdleReap(s: BridgeSession): void {
+    this.clearIdleTimer(s)
+    const proc = s.proc
+    if (!proc || proc.isClosed || this.disposed) return
+    if (!this.isIdleForReap(s, proc) && !proc.hasPendingServerRequests) return
+    const timer = setTimeout(() => {
+      if (s.idleTimer === timer) s.idleTimer = undefined
+      if (this.disposed || s.proc !== proc || proc.isClosed) return
+      if (proc.hasPendingServerRequests) {
+        this.scheduleIdleReap(s)
+        return
+      }
+      if (!this.isIdleForReap(s, proc)) return
+      void this.reapIdleChild(s, proc)
+    }, this.idleTimeoutMs)
+    timer.unref?.()
+    s.idleTimer = timer
+  }
+
+  private async reapIdleChild(s: BridgeSession, proc: AcpProcess): Promise<void> {
+    if (!this.isIdleForReap(s, proc)) return
+    // Stop the idle child without calling session/close or clearing stored session ID so the next turn resumes.
+    this.clearIdleTimer(s)
+    this.untrackWarmedIdle(s.sessionID)
+    this.intentionallyDisposed.add(proc)
+    this.activeProcs.delete(proc)
+    if (s.proc === proc) {
+      s.proc = undefined
+      s.acpSessionId = undefined
+      s.acpToolsSignature = undefined
+      s.lastModelId = undefined
+      s.lastModeApplied = undefined
+    }
+    try {
+      await proc.dispose()
+    } catch {}
+    if (!this.disposed) this.notifyChanged(s.sessionID)
   }
 
   updateContextSnapshot(
@@ -936,11 +1029,16 @@ export class SessionBridgeManager {
     const s = this.getOrCreateSession(sessionID)
     s.mode = mode
     if (s.proc && !s.proc.isClosed && s.acpSessionId) {
+      this.clearIdleTimer(s)
+      s.modeSetPending = (s.modeSetPending ?? 0) + 1
       try {
         await s.proc.setMode(s.acpSessionId, mode)
         s.lastModeApplied = mode
       } catch (err) {
         s.lastError = err instanceof Error ? err.message : String(err)
+      } finally {
+        s.modeSetPending = Math.max(0, (s.modeSetPending ?? 1) - 1)
+        this.scheduleIdleReap(s)
       }
     }
     this.notifyChanged(sessionID)
@@ -1037,6 +1135,7 @@ export class SessionBridgeManager {
     await this.resetSession(sessionID)
     const s = this.sessions.get(sessionID)
     if (s && !s.activeTurn && !s.startLock) {
+      this.clearIdleTimer(s)
       this.sessions.delete(sessionID)
     }
     this.notifyChanged(sessionID)
@@ -1161,6 +1260,7 @@ export class SessionBridgeManager {
       }
     }
     turn.pendingMcpCalls.clear()
+    this.rememberAbandonedCalls(s, turn)
     turn.dispatchedCallIds.clear()
 
     if (s.proc && !s.proc.isClosed && s.acpSessionId) {
@@ -1170,7 +1270,20 @@ export class SessionBridgeManager {
     }
     this.finishControllerWithError(turn, new Error(reason))
     s.activeTurn = undefined
+    this.scheduleIdleReap(s)
     this.notifyChanged(sessionID)
+  }
+
+  private rememberAbandonedCalls(s: BridgeSession, turn: ActiveTurn): void {
+    if (turn.dispatchedCallIds.size === 0) return
+    const ids = (s.abandonedCallIds ??= new Set())
+    for (const id of turn.dispatchedCallIds) {
+      ids.add(id)
+    }
+    for (const oldest of ids) {
+      if (ids.size <= MAX_ABANDONED_CALL_IDS) break
+      ids.delete(oldest)
+    }
   }
 
   private finishTurnCleanStop(
@@ -1203,6 +1316,7 @@ export class SessionBridgeManager {
       }
     }
     turn.pendingMcpCalls.clear()
+    this.rememberAbandonedCalls(s, turn)
     turn.dispatchedCallIds.clear()
 
     this.closeOpenBlocks(turn)
@@ -1239,6 +1353,7 @@ export class SessionBridgeManager {
     if (s.activeTurn === turn) {
       s.activeTurn = undefined
     }
+    this.scheduleIdleReap(s)
   }
 
   async disposeAll(): Promise<void> {
@@ -1261,6 +1376,7 @@ export class SessionBridgeManager {
     }
     const snapshot = [...this.sessions.values()]
     for (const s of snapshot) {
+      this.clearIdleTimer(s)
       if (s.activeTurn) {
         this.finishTurnCleanStop(
           s,
@@ -1717,6 +1833,7 @@ export class SessionBridgeManager {
     ) {
       return
     }
+    this.clearIdleTimer(s)
     s.lastError = `agy acp exited (code=${code}, signal=${signal})${tail ? `: ${tail.split("\n").at(-1)}` : ""}`
     s.acpSessionId = undefined
     s.acpToolsSignature = undefined
@@ -1750,6 +1867,7 @@ export class SessionBridgeManager {
         }
       }
       turn.pendingMcpCalls.clear()
+      this.rememberAbandonedCalls(s, turn)
       turn.dispatchedCallIds.clear()
       turn.bufferedParts.length = 0
       s.activeTurn = undefined
@@ -2430,6 +2548,7 @@ export class SessionBridgeManager {
       }
     }
     turn.pendingMcpCalls.clear()
+    this.rememberAbandonedCalls(s, turn)
     turn.dispatchedCallIds.clear()
 
     this.closeOpenBlocks(turn)
@@ -2453,6 +2572,7 @@ export class SessionBridgeManager {
     if (s.activeTurn === turn) {
       s.activeTurn = undefined
     }
+    this.scheduleIdleReap(s)
     this.notifyChanged(s.sessionID)
   }
 
@@ -2541,7 +2661,34 @@ export class SessionBridgeManager {
         const hdrs = options.headers ?? {}
         const sessionID = String(hdrs["x-opencode-session-id"] ?? "__default__")
         const variant = String(hdrs["x-opencode-variant"] ?? "") || undefined
+        const reqKind = String(hdrs["x-opencode-request-kind"] ?? "primary")
         const s = bridge.getOrCreateSession(sessionID)
+
+        // Auxiliary requests (generate, compaction, title) must never interrupt or take over an active turn.
+        // Checked at entry, after cooldown/settling waits, after model-target setup, and synchronously
+        // right before publishing s.activeTurn.
+        const assertAuxiliaryIdle = () => {
+          if (
+            reqKind !== "primary" &&
+            (s.activeTurn || s.startLock || (s.primaryPending ?? 0) > 0)
+          ) {
+            throw new Error(
+              `Cannot run Antigravity ACP "${reqKind}" request while an active turn is in progress. Wait for the turn to finish or configure a non-ACP model.`,
+            )
+          }
+        }
+        assertAuxiliaryIdle()
+
+        // A late tool-result continuation from a turn that already ended must not spawn or prompt agy.
+        if (
+          reqKind === "primary" &&
+          s.abandonedCallIds &&
+          isAbandonedContinuation(options.prompt, s.abandonedCallIds)
+        ) {
+          return {
+            stream: bridge.createImmediateTextStream(ABANDONED_CALL_TEXT, "dead_turn_continuation"),
+          }
+        }
 
         // Check if this is an OpenCode tool-result continuation step for an active ACP turn
         const existingTurn = s.activeTurn
@@ -2597,42 +2744,55 @@ export class SessionBridgeManager {
             })
             return { stream }
           }
-
-          // Mismatched turn (user interrupted & sent new prompt): tear down stale activeTurn
-          await bridge.handleInterrupt(sessionID, "Superseded by new prompt")
-        } else if (existingTurn) {
-          await bridge.handleInterrupt(sessionID, "Superseded by new prompt")
         }
 
-        if (isSyntheticRestartAfterError(options.prompt)) {
-          return {
-            stream: bridge.createImmediateTextStream(
-              "Skipped auto-resume after server restart because the previous Antigravity turn halted on an API error. Send a new message when ready.",
-              "restart_skipped",
-            ),
+        // Reserve primaryPending BEFORE awaiting handleInterrupt so an auxiliary request cannot slip in while
+        // the superseded turn is tearing down.
+        if (reqKind === "primary") s.primaryPending = (s.primaryPending ?? 0) + 1
+        try {
+          if (existingTurn) {
+            await bridge.handleInterrupt(sessionID, "Superseded by new prompt")
           }
-        }
 
-        await bridge.loadPersistedCooldown()
-
-        // Per-pool breaker: the global cooldown blocks everything, otherwise
-        // only the current turn's quota pool is gated — switching pools works
-        // with zero lockout.
-        const activeCooldown = bridge.cooldownForModel(modelID)
-        if (activeCooldown) {
-          const secs = Math.ceil((activeCooldown.until - Date.now()) / 1000)
-          return {
-            stream: bridge.createImmediateTextStream(
-              `Antigravity ACP cooldown active (${secs}s remaining) after upstream API error (${activeCooldown.reason}) to protect your account from retry loops.`,
-              "circuit_open",
-            ),
+          // Fresh user input: abandoned calls from prior turns are now ordinary history.
+          if (
+            reqKind === "primary" &&
+            options.prompt.findLast((m) => m.role !== "system")?.role === "user"
+          ) {
+            s.abandonedCallIds = undefined
           }
-        }
 
-        // A real turn is starting on this session: it is no longer an idle
-        // warmed session, so drop it from the LRU pool (eviction only bounds
-        // sessions that never ran a turn).
-        bridge.untrackWarmedIdle(sessionID)
+          if (isSyntheticRestartAfterError(options.prompt)) {
+            return {
+              stream: bridge.createImmediateTextStream(
+                "Skipped auto-resume after server restart because the previous Antigravity turn halted on an API error. Send a new message when ready.",
+                "restart_skipped",
+              ),
+            }
+          }
+
+          await bridge.loadPersistedCooldown()
+          assertAuxiliaryIdle()
+
+          // Per-pool breaker: the global cooldown blocks everything, otherwise
+          // only the current turn's quota pool is gated — switching pools works
+          // with zero lockout.
+          const activeCooldown = bridge.cooldownForModel(modelID)
+          if (activeCooldown) {
+            const secs = Math.ceil((activeCooldown.until - Date.now()) / 1000)
+            return {
+              stream: bridge.createImmediateTextStream(
+                `Antigravity ACP cooldown active (${secs}s remaining) after upstream API error (${activeCooldown.reason}) to protect your account from retry loops.`,
+                "circuit_open",
+              ),
+            }
+          }
+
+          // A real turn is starting on this session: it is no longer an idle
+          // warmed session, so drop it from the LRU pool (eviction only bounds
+          // sessions that never ran a turn).
+          bridge.untrackWarmedIdle(sessionID)
+          bridge.clearIdleTimer(s)
 
         // Foreground reservation: protects `s.proc` from idle-LRU eviction
         // while ensureAcpSession / setModel await. Released once s.activeTurn
@@ -2699,6 +2859,7 @@ export class SessionBridgeManager {
         // The settling prompt may have tripped a pool breaker while we waited:
         // recheck AFTER the barrier (and before ensureAcpSession) so the
         // follow-up is blocked for that pool while unrelated pools proceed.
+        assertAuxiliaryIdle()
         {
           const postSettleCooldown = bridge.cooldownForModel(modelID)
           if (postSettleCooldown) {
@@ -2778,6 +2939,7 @@ export class SessionBridgeManager {
           }
         }
         await applyModelTarget()
+        assertAuxiliaryIdle()
 
         // A resetSession landing during setModel disposes `proc` and clears the
         // session: revalidate BEFORE installing s.activeTurn or calling
@@ -2830,6 +2992,8 @@ export class SessionBridgeManager {
           await bridge.runStorageSet(sessionID, acpSessionId)
         }
         options.abortSignal?.throwIfAborted()
+        // Final synchronous check with no await before s.activeTurn = turn.
+        assertAuxiliaryIdle()
         const promptBlocks =
           needsHandoff || (hadFreshStart && nonSystemTurnCount > 1)
             ? buildTextOnlyHandoffPromptBlocks(options.prompt, { maxChars: 16_000 })
@@ -2983,11 +3147,13 @@ export class SessionBridgeManager {
                 }
               }
               turn.pendingMcpCalls.clear()
+              bridge.rememberAbandonedCalls(s, turn)
               turn.dispatchedCallIds.clear()
 
               s.lastError = error.message
               bridge.finishControllerWithError(turn, error)
               if (s.activeTurn === turn) s.activeTurn = undefined
+              bridge.scheduleIdleReap(s)
               bridge.notifyChanged(sessionID)
             })
         })
@@ -2995,6 +3161,12 @@ export class SessionBridgeManager {
         return { stream }
         } finally {
           s.foregroundCount = Math.max(0, (s.foregroundCount ?? 1) - 1)
+        }
+        } finally {
+          if (reqKind === "primary") {
+            s.primaryPending = Math.max(0, (s.primaryPending ?? 1) - 1)
+            if (!s.activeTurn && s.primaryPending === 0) bridge.scheduleIdleReap(s)
+          }
         }
       },
     }

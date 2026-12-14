@@ -175,6 +175,7 @@ Set these in the environment of the process that loads the plugin.
 | `ANTIGRAVITY_ACP_PREAMBLE_FILE` | Overrides `~/.config/opencode/antigravity-acp-preamble.md`. |
 | `ANTIGRAVITY_ACP_DEBUG_TOOLS` | Only `1` enables logging. |
 | `ANTIGRAVITY_ACP_DEBUG_TOOLS_FILE` | Overrides `antigravity-acp-toolcalls.jsonl` in the OS temporary directory. |
+| `AGY_IDLE_TIMEOUT_MS` | Idle child reaper timeout in milliseconds (default `1800000` = 30 min; keeps stored session ID for resume). |
 
 ## Development
 

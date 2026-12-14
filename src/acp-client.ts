@@ -19,6 +19,27 @@ export function isStructuredQuotaError(err: unknown): boolean {
   return !!data && typeof data === "object" && (data as { status?: unknown }).status === "RESOURCE_EXHAUSTED"
 }
 
+// Default idle timeout before reaping an idle agy child while keeping its stored session ID for resume.
+export const DEFAULT_IDLE_TIMEOUT_MS = 30 * 60 * 1000
+const MAX_TIMER_MS = 2_147_483_647
+
+export function resolveIdleTimeoutMs(
+  option?: unknown,
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  if (typeof option === "number" && Number.isFinite(option) && option >= 1) {
+    return Math.min(Math.floor(option), MAX_TIMER_MS)
+  }
+  const raw = env.AGY_IDLE_TIMEOUT_MS?.trim()
+  if (raw && /^\d+$/.test(raw)) {
+    const parsed = Number(raw)
+    if (Number.isFinite(parsed) && parsed >= 1) {
+      return Math.min(parsed, MAX_TIMER_MS)
+    }
+  }
+  return DEFAULT_IDLE_TIMEOUT_MS
+}
+
 function isExecutableFile(filePath: string): boolean {
   try {
     const stat = fs.statSync(filePath)
@@ -674,6 +695,12 @@ export class AcpProcess {
     }
   }
 
+  private pendingServerRequests = 0
+
+  get hasPendingServerRequests(): boolean {
+    return this.pendingServerRequests > 0
+  }
+
   private handleLine(line: string): void {
     let msg: any
     try {
@@ -718,7 +745,10 @@ export class AcpProcess {
 
     // Server -> Client request (e.g. session/request_permission)
     if (msg.id !== undefined && typeof msg.method === "string") {
-      void this.handleServerRequest(msg.id, msg.method, msg.params)
+      this.pendingServerRequests++
+      void this.handleServerRequest(msg.id, msg.method, msg.params).finally(() => {
+        this.pendingServerRequests = Math.max(0, this.pendingServerRequests - 1)
+      })
       return
     }
 
