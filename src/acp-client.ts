@@ -19,6 +19,39 @@ export function isStructuredQuotaError(err: unknown): boolean {
   return !!data && typeof data === "object" && (data as { status?: unknown }).status === "RESOURCE_EXHAUSTED"
 }
 
+export class AcpTimeoutError extends Error {
+  readonly acpTimeout = true
+  constructor(
+    readonly method: string,
+    readonly timeoutMs: number,
+  ) {
+    super(`ACP request ${method} timed out after ${timeoutMs}ms`)
+    this.name = "AcpTimeoutError"
+  }
+}
+
+// Default inactivity timeout for session/prompt: resets on child output and pauses while waiting
+// on user prompts or relayed host tools, so long healthy turns finish while stalled children fail.
+export const DEFAULT_PROMPT_TIMEOUT_MS = 90 * 60 * 1000
+const MAX_TIMER_MS = 2_147_483_647
+
+export function resolvePromptTimeoutMs(
+  option?: unknown,
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  if (typeof option === "number" && Number.isFinite(option) && option >= 1) {
+    return Math.min(Math.floor(option), MAX_TIMER_MS)
+  }
+  const raw = env.AGY_PROMPT_TIMEOUT_MS?.trim()
+  if (raw && /^\d+$/.test(raw)) {
+    const parsed = Number(raw)
+    if (Number.isFinite(parsed) && parsed >= 1) {
+      return Math.min(parsed, MAX_TIMER_MS)
+    }
+  }
+  return DEFAULT_PROMPT_TIMEOUT_MS
+}
+
 function isExecutableFile(filePath: string): boolean {
   try {
     const stat = fs.statSync(filePath)
@@ -404,12 +437,15 @@ export interface AcpProcessOptions {
   readonly onElicitation?: (params: AcpElicitationRequestParams) => Promise<AcpElicitationResponse>
   readonly onExit?: (code: number | null, signal: NodeJS.Signals | null, stderrTail: string) => void
   readonly onLog?: (level: "warn" | "debug", message: string, meta?: Record<string, unknown>) => void
+  readonly promptTimeoutMs?: number
 }
 
 interface PendingRpc {
   readonly resolve: (value: any) => void
   readonly reject: (reason?: any) => void
-  readonly timer?: ReturnType<typeof setTimeout>
+  readonly method: string
+  readonly inactivityMs?: number
+  timer?: ReturnType<typeof setTimeout>
   readonly signal?: AbortSignal
   readonly onAbort?: () => void
 }
@@ -519,6 +555,8 @@ export class AcpProcess {
   private closed = false
   private exitNotified = false
   private binary: string
+  private terminating = false
+  private inactivityPauses = 0
 
   constructor(private readonly options: AcpProcessOptions) {
     const args = ["acp", "--stdio", "--process-per-session"]
@@ -538,8 +576,11 @@ export class AcpProcess {
     ) as ChildProcessWithoutNullStreams
 
     this.proc.stdin.on("error", (err) => {
-      this.closed = true
-      this.failAllPending(err)
+      this.failOnStdinBroken(err)
+    })
+
+    this.proc.stdin.on("close", () => {
+      this.failOnStdinBroken(new Error("agy acp stdin closed"))
     })
 
     this.proc.stdout.on("error", () => {})
@@ -547,6 +588,7 @@ export class AcpProcess {
     this.proc.stderr.on("error", () => {})
 
     this.proc.stdout.on("data", (chunk: Buffer) => {
+      this.touchActivity()
       this.buffer += this.decoder.write(chunk)
       if (this.buffer.length > MAX_STDOUT_BUFFER_BYTES) {
         this.buffer = ""
@@ -609,6 +651,61 @@ export class AcpProcess {
 
   get isClosed(): boolean {
     return this.closed
+  }
+
+  private failOnStdinBroken(err: Error): void {
+    if (this.closed) return
+    this.closed = true
+    this.failAllPending(err)
+  }
+
+  private armInactivityTimer(id: number, entry: PendingRpc): void {
+    if (entry.timer) {
+      clearTimeout(entry.timer)
+      entry.timer = undefined
+    }
+    if (!entry.inactivityMs || this.inactivityPauses > 0) return
+    entry.timer = setTimeout(() => {
+      if (this.inactivityPauses > 0) return
+      if (!this.pending.delete(id)) return
+      if (entry.signal && entry.onAbort) {
+        try {
+          entry.signal.removeEventListener("abort", entry.onAbort)
+        } catch {}
+      }
+      entry.reject(new AcpTimeoutError(entry.method, entry.inactivityMs!))
+    }, entry.inactivityMs)
+  }
+
+  touchActivity(): void {
+    if (this.inactivityPauses > 0) return
+    for (const [id, entry] of this.pending) {
+      if (entry.inactivityMs) this.armInactivityTimer(id, entry)
+    }
+  }
+
+  /**
+   * Pauses inactivity timers while the host or user owns the wait (permission
+   * dialogs, form elicitations, or relayed host tools). Returns an idempotent
+   * resume callback that re-arms timers once all active pauses finish.
+   */
+  suspendInactivity(): () => void {
+    this.inactivityPauses++
+    if (this.inactivityPauses === 1) {
+      for (const entry of this.pending.values()) {
+        if (entry.inactivityMs && entry.timer) {
+          clearTimeout(entry.timer)
+          entry.timer = undefined
+        }
+      }
+    }
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      if (this.inactivityPauses > 0) this.inactivityPauses--
+      if (this.inactivityPauses === 0) this.touchActivity()
+    }
   }
 
   private notifyExit(
@@ -718,7 +815,8 @@ export class AcpProcess {
 
     // Server -> Client request (e.g. session/request_permission)
     if (msg.id !== undefined && typeof msg.method === "string") {
-      void this.handleServerRequest(msg.id, msg.method, msg.params)
+      const resume = this.suspendInactivity()
+      void this.handleServerRequest(msg.id, msg.method, msg.params).finally(resume)
       return
     }
 
@@ -797,7 +895,10 @@ export class AcpProcess {
     try {
       let ok = true
       this.proc.stdin.write(`${JSON.stringify(payload)}\n`, (err) => {
-        if (err) ok = false
+        if (err) {
+          ok = false
+          this.failOnStdinBroken(err)
+        }
       })
       return ok
     } catch {
@@ -805,7 +906,13 @@ export class AcpProcess {
     }
   }
 
-  request<T = any>(method: string, params: unknown, timeoutMs?: number, signal?: AbortSignal): Promise<T> {
+  request<T = any>(
+    method: string,
+    params: unknown,
+    timeoutMs?: number,
+    signal?: AbortSignal,
+    opts?: { readonly inactivity?: boolean },
+  ): Promise<T> {
     if (this.closed) {
       return Promise.reject(new Error(`Cannot call ${method}: agy acp process is closed`))
     }
@@ -815,11 +922,13 @@ export class AcpProcess {
       )
     }
     const id = this.nextId++
+    const hasTimeout = typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
+    const inactivityMs = hasTimeout && opts?.inactivity ? timeoutMs : undefined
     return new Promise<T>((resolve, reject) => {
-      let timer: ReturnType<typeof setTimeout> | undefined
+      let entry!: PendingRpc
       const onAbort = () => {
         if (this.pending.has(id)) {
-          if (timer) clearTimeout(timer)
+          if (entry.timer) clearTimeout(entry.timer)
           this.pending.delete(id)
           try {
             signal?.removeEventListener("abort", onAbort)
@@ -831,26 +940,33 @@ export class AcpProcess {
         }
       }
       const cleanup = () => {
-        if (timer) clearTimeout(timer)
+        if (entry.timer) clearTimeout(entry.timer)
         if (signal && onAbort) {
           try {
             signal.removeEventListener("abort", onAbort)
           } catch {}
         }
       }
-      timer =
-        timeoutMs && timeoutMs > 0
-          ? setTimeout(() => {
-              this.pending.delete(id)
-              try {
-                signal?.removeEventListener("abort", onAbort)
-              } catch {}
-              const err = new Error(`ACP request ${method} timed out after ${timeoutMs}ms`)
-              ;(err as any).acpTimeout = true
-              reject(err)
-            }, timeoutMs)
-          : undefined
-      this.pending.set(id, { resolve, reject, timer, signal, onAbort })
+      entry = {
+        resolve,
+        reject,
+        method,
+        inactivityMs,
+        timer:
+          hasTimeout && !inactivityMs
+            ? setTimeout(() => {
+                this.pending.delete(id)
+                try {
+                  signal?.removeEventListener("abort", onAbort)
+                } catch {}
+                reject(new AcpTimeoutError(method, timeoutMs!))
+              }, timeoutMs)
+            : undefined,
+        signal,
+        onAbort,
+      }
+      if (inactivityMs) this.armInactivityTimer(id, entry)
+      this.pending.set(id, entry)
       if (signal) {
         try {
           signal.addEventListener("abort", onAbort, { once: true })
@@ -965,7 +1081,17 @@ export class AcpProcess {
     prompt: readonly AcpContentBlock[],
     options?: { readonly signal?: AbortSignal; readonly timeoutMs?: number },
   ): Promise<AcpPromptResult> {
-    return this.request("session/prompt", { sessionId, prompt }, options?.timeoutMs ?? 0, options?.signal)
+    const effectiveTimeout =
+      options?.timeoutMs === 0
+        ? 0
+        : typeof options?.timeoutMs === "number" &&
+            Number.isFinite(options.timeoutMs) &&
+            options.timeoutMs >= 1
+          ? Math.min(Math.floor(options.timeoutMs), MAX_TIMER_MS)
+          : resolvePromptTimeoutMs(this.options.promptTimeoutMs)
+    return this.request("session/prompt", { sessionId, prompt }, effectiveTimeout, options?.signal, {
+      inactivity: effectiveTimeout > 0,
+    })
   }
 
   notifyCancel(sessionId: string): void {
@@ -978,13 +1104,15 @@ export class AcpProcess {
   }
 
   killImmediate(): void {
-    if (this.proc.exitCode !== null || this.proc.signalCode !== null) {
+    if (this.proc.pid === undefined || this.proc.exitCode !== null || this.proc.signalCode !== null) {
       this.closed = true
+      this.terminating = true
       this.failAllPending(new Error("AcpProcess halted immediately"))
       this.destroyStreams()
       return
     }
-    if (this.closed) return
+    if (this.terminating) return
+    this.terminating = true
     this.closed = true
     this.failAllPending(new Error("AcpProcess halted immediately"))
     this.signalProcess("SIGTERM")
@@ -1003,13 +1131,15 @@ export class AcpProcess {
   }
 
   async dispose(): Promise<void> {
-    if (this.proc.exitCode !== null || this.proc.signalCode !== null) {
+    if (this.proc.pid === undefined || this.proc.exitCode !== null || this.proc.signalCode !== null) {
       this.closed = true
+      this.terminating = true
       this.failAllPending(new Error("AcpProcess disposed"))
       this.destroyStreams()
       return
     }
-    if (this.closed) return
+    if (this.terminating) return
+    this.terminating = true
     this.closed = true
     this.failAllPending(new Error("AcpProcess disposed"))
     try {

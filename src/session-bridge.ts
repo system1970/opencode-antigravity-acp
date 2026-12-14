@@ -9,6 +9,7 @@ import type { Plugin } from "@opencode/plugin/effect"
 import { Effect } from "effect"
 import {
   AcpProcess,
+  AcpTimeoutError,
   AgyNotFoundError,
   FALLBACK_MODELS,
   buildModelCatalog,
@@ -16,6 +17,7 @@ import {
   hasLiveModelCatalog,
   isStructuredQuotaError,
   resolveAcpModelTarget,
+  resolvePromptTimeoutMs,
   type AcpDiscoveredModel,
   type AcpElicitationRequestParams,
   type AcpElicitationResponse,
@@ -142,6 +144,7 @@ interface ActiveTurn {
   readonly pendingMcpCalls: Map<string, PendingMcpCall>
   readonly dispatchedCallIds: Set<string>
   flushTimer?: ReturnType<typeof setTimeout>
+  inactivityResume?: () => void
   promptSettled: boolean
   abortedOnApiError?: boolean
   promptResult?: AcpPromptResult
@@ -465,6 +468,7 @@ export class SessionBridgeManager {
    */
   private warmedIdleSessions: string[] = []
   private readonly readPreamble: typeof readAcpPreamble
+  private readonly promptTimeoutMs: number
 
   constructor(
     private readonly ctx: Plugin.Context,
@@ -494,6 +498,9 @@ export class SessionBridgeManager {
       callTool: (sessionID, toolName, args, signal) =>
         this.handleIncomingMcpCall(sessionID, toolName, args, signal),
     })
+    this.promptTimeoutMs = resolvePromptTimeoutMs(
+      (ctx.options as Record<string, unknown> | undefined)?.promptTimeoutMs,
+    )
   }
 
   async start(): Promise<void> {
@@ -1134,6 +1141,7 @@ export class SessionBridgeManager {
     const s = this.sessions.get(sessionID)
     if (!s?.activeTurn) return
     const turn = s.activeTurn
+    this.releaseTurnInactivityPause(turn)
     if (turn.flushTimer) {
       clearTimeout(turn.flushTimer)
       turn.flushTimer = undefined
@@ -1180,6 +1188,7 @@ export class SessionBridgeManager {
     rawFinish: string,
     local = false,
   ): void {
+    this.releaseTurnInactivityPause(turn)
     if (turn.flushTimer) {
       clearTimeout(turn.flushTimer)
       turn.flushTimer = undefined
@@ -1726,6 +1735,7 @@ export class SessionBridgeManager {
     s.pendingFreshHandoff = undefined
     if (s.activeTurn) {
       const turn = s.activeTurn
+      this.releaseTurnInactivityPause(turn)
       if (turn.flushTimer) {
         clearTimeout(turn.flushTimer)
         turn.flushTimer = undefined
@@ -2042,6 +2052,10 @@ export class SessionBridgeManager {
       })
     }
 
+    if (turn.dispatchedCallIds.size > 0 && !turn.inactivityResume) {
+      turn.inactivityResume = s.proc?.suspendInactivity?.()
+    }
+
     const finishReason: LanguageModelV3FinishReason = {
       unified: "tool-calls",
       raw: "tool_calls",
@@ -2056,6 +2070,13 @@ export class SessionBridgeManager {
     try {
       ctrl?.close()
     } catch {}
+  }
+
+  private releaseTurnInactivityPause(turn: ActiveTurn): void {
+    const resume = turn.inactivityResume
+    if (!resume) return
+    turn.inactivityResume = undefined
+    resume()
   }
 
   private detachController(turn: ActiveTurn): ReadableStreamDefaultController<LanguageModelV3StreamPart> | undefined {
@@ -2407,6 +2428,7 @@ export class SessionBridgeManager {
   }
 
   private finalizeTurnStop(s: BridgeSession, turn: ActiveTurn): void {
+    this.releaseTurnInactivityPause(turn)
     if (turn.flushTimer) {
       clearTimeout(turn.flushTimer)
       turn.flushTimer = undefined
@@ -2583,6 +2605,8 @@ export class SessionBridgeManager {
                   pending.abortCleanup = undefined
                 }
               }
+              bridge.releaseTurnInactivityPause(existingTurn)
+              s.proc?.touchActivity?.()
 
               if (existingTurn.promptSettled) {
                 if (existingTurn.promptError) {
@@ -2860,7 +2884,9 @@ export class SessionBridgeManager {
             const preamble = bridge.readPreamble(s.sessionID, s.cwd)
             if (preamble !== undefined) promptBlocks.unshift({ type: "text", text: preamble })
           }
-          const pending = proc.prompt(acpSessionId, promptBlocks)
+          const pending = proc.prompt(acpSessionId, promptBlocks, {
+            timeoutMs: bridge.promptTimeoutMs,
+          })
           // Track the in-flight prompt so a follow-up turn waits for a
           // cancelled prompt to settle server-side before sending a new one
           // on the same live proc. Never rejects; clears itself on settle.
@@ -2884,6 +2910,7 @@ export class SessionBridgeManager {
               turn.promptSettled = true
               turn.promptResult = res
               s.lastError = null
+              bridge.releaseTurnInactivityPause(turn)
               if (turn.flushTimer) {
                 clearTimeout(turn.flushTimer)
                 turn.flushTimer = undefined
@@ -2916,6 +2943,29 @@ export class SessionBridgeManager {
               turn.promptSettled = true
               const error = err instanceof Error ? err : new Error(String(err))
               turn.promptError = error
+
+              if (error instanceof AcpTimeoutError) {
+                s.lastError = error.message
+                bridge.intentionallyDisposed.add(proc)
+                bridge.activeProcs.delete(proc)
+                if (s.proc === proc) {
+                  s.proc = undefined
+                  s.acpSessionId = undefined
+                }
+                s.lastModelId = undefined
+                s.lastModeApplied = undefined
+                s.settlingPrompt = undefined
+                proc.killImmediate()
+                bridge.finishTurnCleanStop(
+                  s,
+                  turn,
+                  `Antigravity ACP stopped this turn because the local agy process stopped responding (${error.message}). Send a new message to continue.`,
+                  "agy_prompt_timeout",
+                  true,
+                )
+                bridge.notifyChanged(sessionID)
+                return
+              }
 
               if (API_ERROR_ABORT_PATTERN.test(error.message)) {
                 turn.abortedOnApiError = true
@@ -2963,6 +3013,7 @@ export class SessionBridgeManager {
                 return
               }
 
+              bridge.releaseTurnInactivityPause(turn)
               if (turn.flushTimer) {
                 clearTimeout(turn.flushTimer)
                 turn.flushTimer = undefined

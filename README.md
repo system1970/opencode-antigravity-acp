@@ -175,6 +175,7 @@ Set these in the environment of the process that loads the plugin.
 | `ANTIGRAVITY_ACP_PREAMBLE_FILE` | Overrides `~/.config/opencode/antigravity-acp-preamble.md`. |
 | `ANTIGRAVITY_ACP_DEBUG_TOOLS` | Only `1` enables logging. |
 | `ANTIGRAVITY_ACP_DEBUG_TOOLS_FILE` | Overrides `antigravity-acp-toolcalls.jsonl` in the OS temporary directory. |
+| `AGY_PROMPT_TIMEOUT_MS` | Prompt inactivity timeout in milliseconds (default `5400000` = 90 min; resets on child output and pauses while waiting on user prompts or relayed tools). |
 
 ## Development
 
