@@ -8,6 +8,7 @@ import {
 } from "./history-sanitizer.js"
 import { AcpRpc } from "./rpc.js"
 import { SessionBridgeManager } from "./session-bridge.js"
+import { summarizeTitleFromMessages } from "./title.js"
 
 function buildModelEntries(models: readonly AcpDiscoveredModel[], bridgeGeneration: string): any[] {
   return models.map((m) => ({
@@ -40,23 +41,6 @@ function buildModelEntries(models: readonly AcpDiscoveredModel[], bridgeGenerati
       output: 65536,
     },
   }))
-}
-
-function summarizeTitleFromMessages(messages: readonly any[]): string | undefined {
-  let hasNonTextUserPart = false
-  for (const msg of messages) {
-    if (msg?.role !== "user" || !Array.isArray(msg.content)) continue
-    const text = msg.content
-      .filter((p: any) => p?.type === "text" && typeof p.text === "string")
-      .map((p: any) => p.text)
-      .join(" ")
-      .replace(/\s+/g, " ")
-      .trim()
-    if (text) return text.length > 60 ? `${text.slice(0, 57)}...` : text
-    if (msg.content.some((p: any) => p?.type !== "text")) hasNonTextUserPart = true
-  }
-  // An image- or file-only first message still gets a local title instead of an ACP turn.
-  return hasNonTextUserPart ? "Attachment" : undefined
 }
 
 export default Plugin.define({
@@ -174,9 +158,9 @@ export default Plugin.define({
         "title",
         (input) =>
           Effect.sync(() => {
-            if (input.result) return
+            if (input.result !== undefined) return
             const derived = summarizeTitleFromMessages(input.messages as any[])
-            if (derived) input.result = derived
+            if (derived !== undefined) input.result = derived
           }),
         { providerID: ACP_PROVIDER_ID as any },
       )

@@ -32,6 +32,7 @@ import {
   stripUnsafeInternalLines,
 } from "../src/history-sanitizer.js"
 import plugin from "../src/index.js"
+import { summarizeTitleFromMessages } from "../src/title.js"
 import { McpRelayServer } from "../src/mcp-relay.js"
 import { elicitationToQuestions, parseQuestionToolAnswers } from "../src/question-bridge.js"
 import {
@@ -3241,6 +3242,74 @@ describe("Auxiliary session hooks, fallback title, parameterized data: URIs", ()
       }
       await Effect.runPromise(scoped.fn(textFirst))
       expect(textFirst.result).toBe("describe it")
+    })
+  })
+
+  test("title: unwraps OpenCode <message> prompt wrapper and skips re-title prompts cleanly", async () => {
+    const userMsg = (text: string) => [{ role: "user", content: [{ type: "text", text }] }]
+    const cases: Array<readonly [string, string]> = [
+      [
+        "Here is the first message of the conversation:\n\n<message>\nFix the login timeout   on retry\n</message>\n\nReply with only the title.",
+        "Fix the login timeout on retry",
+      ],
+      [
+        "Here is the first message of the conversation:\n\n<message>\nWhy does <conversation>foo</conversation> Current title: break?\n</message>\n\nReply with only the title.",
+        "Why does <conversation>foo</conversation> Current title: ...",
+      ],
+      [
+        "Here is the first message of the conversation:\n\n<message>\nFix </message> tag parsing\n</message>\n\nReply with only the title.",
+        "Fix </message> tag parsing",
+      ],
+      [
+        "Explain <conversation>x</conversation> and Current title: format",
+        "Explain <conversation>x</conversation> and Current title:...",
+      ],
+      [
+        "Here is the conversation so far:\n\n<conversation>\nUser: see <message>hello</message>\n</conversation>\n\nCurrent title: Existing Title\nReply with only a different title.",
+        "",
+      ],
+      [
+        "Here is the first message of the conversation:\n\n<message>\nFix the login timeout\n</message>\n\nCurrent title: Existing Title\nReply with only a different title.",
+        "",
+      ],
+      [
+        "Here is the first message of the conversation:\n\n<message>\n   \n</message>\n\nReply with only the title.",
+        "",
+      ],
+    ]
+    for (const [text, expected] of cases) {
+      expect(summarizeTitleFromMessages(userMsg(text))).toBe(expected)
+    }
+
+    expect(
+      summarizeTitleFromMessages([
+        {
+          role: "user",
+          content: [
+            { type: "file", mediaType: "image/png", data: "QUFBQQ==" },
+            { type: "text", text: "Here is the first message of the conversation:\n\n<message>\n   \n</message>\n\nReply with only the title." },
+          ],
+        },
+      ]),
+    ).toBe("Attachment")
+
+    // Hook propagates "" verbatim and leaves an already-set "" untouched.
+    await withPluginHooks(async (regs) => {
+      const scoped = regs.find((r) => r.name === "title" && r.opts?.providerID === ACP_PROVIDER_ID)!
+      const retitle: any = {
+        model: { providerID: ACP_PROVIDER_ID },
+        messages: userMsg("Here is the conversation so far:\n\n<conversation>\nUser: hi\n</conversation>\n\nCurrent title: Keep Me\nReply with only a different title."),
+      }
+      await Effect.runPromise(scoped.fn(retitle))
+      expect(retitle.result).toBe("")
+
+      const presetEmpty: any = {
+        model: { providerID: ACP_PROVIDER_ID },
+        result: "",
+        messages: userMsg("Should not overwrite"),
+      }
+      await Effect.runPromise(scoped.fn(presetEmpty))
+      expect(presetEmpty.result).toBe("")
     })
   })
 
