@@ -2879,6 +2879,49 @@ describe("Token/context window usage reporting", () => {
     expect(finish?.usage.inputTokens.total).toBe(7777)
     await bridge.disposeAll()
   })
+
+  test("e) clamps cumulative multi-step input to active usage_update and ignores trailing used:0", async () => {
+    const runUsageCase = async (id: string, updates: readonly number[], usage?: Record<string, number>) => {
+      const { bridge } = makeUsageBridge((onUpdate) => async (sid: string) => {
+        for (const used of updates) onUpdate?.(sid, { sessionUpdate: "usage_update", used })
+        return usage ? { stopReason: "end_turn", usage } : { stopReason: "end_turn" }
+      })
+      try {
+        const res = await bridge.createLanguageModel("gemini-4-neon").doStream({
+          prompt: [{ role: "user", content: [{ type: "text", text: id }] }],
+          headers: { "x-opencode-session-id": `ses-usage-e-${id}` },
+        } as any)
+        const parts = await readAllParts(res.stream)
+        return parts.find((p) => p.type === "finish")?.usage
+      } finally {
+        await bridge.disposeAll()
+      }
+    }
+
+    // Multi-step cumulative inputTokens clamped to active usage_update; sum invariant preserved.
+    const clamped = await runUsageCase("clamp", [85_000], {
+      inputTokens: 450_000,
+      outputTokens: 3_000,
+      cachedReadTokens: 400_000,
+      cachedWriteTokens: 20_000,
+      thoughtTokens: 1_000,
+      totalTokens: 453_000,
+    })
+    expect(clamped?.inputTokens).toEqual({ total: 85_000, cacheRead: 85_000, cacheWrite: 0, noCache: 0 })
+    expect(clamped?.outputTokens).toEqual({ total: 3_000, text: 2_000, reasoning: 1_000 })
+
+    // Derived input (total - output), trailing used:0, and latest positive update (growth & shrink).
+    const cases: Array<readonly [string, readonly number[], Record<string, number> | undefined, number]> = [
+      ["derived", [50_000], { outputTokens: 2_000, totalTokens: 202_000 }, 50_000],
+      ["zero-clamp", [64_000, 0], { inputTokens: 320_000, outputTokens: 1_500 }, 64_000],
+      ["zero-fallback", [64_000, 0], undefined, 64_000],
+      ["growing", [40_000, 85_000, 0], { inputTokens: 350_000, outputTokens: 1_000 }, 85_000],
+      ["compacted", [180_000, 45_000, 0], { inputTokens: 350_000, outputTokens: 1_000 }, 45_000],
+    ]
+    for (const [id, updates, usage, expectedInput] of cases) {
+      expect((await runUsageCase(id, updates, usage))?.inputTokens.total).toBe(expectedInput)
+    }
+  })
 })
 
 describe("Antigravity questions via OpenCode's question tool", () => {

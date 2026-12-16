@@ -330,13 +330,23 @@ function buildUsage(
     rawTotal !== undefined && rawOutput !== undefined
       ? Math.max(0, rawTotal - rawOutput)
       : undefined
-  const fallbackContext =
+  const activeContext =
     typeof activeContextUsed === "number" &&
     Number.isFinite(activeContextUsed) &&
     activeContextUsed > 0
       ? activeContextUsed
       : undefined
-  const inputTotal = rawInput ?? derivedInputFromTotal ?? fallbackContext
+  const promptInput = rawInput ?? derivedInputFromTotal
+  // `agy acp` returns turn-cumulative input tokens in `session/prompt` `usage`
+  // (summing across every internal tool-call step), while `usage_update.used`
+  // tracks live single-request context window occupancy. Single-step turns
+  // report `used === 0` or `used >= promptInput` (often `input + output`);
+  // clamp `inputTotal` to `activeContext` only when `promptInput` exceeds it
+  // so multi-step turns reflect actual window occupancy.
+  const inputTotal =
+    promptInput !== undefined && activeContext !== undefined && promptInput > activeContext
+      ? activeContext
+      : (promptInput ?? activeContext)
   const cacheRead =
     rawCacheRead !== undefined && inputTotal !== undefined
       ? Math.min(rawCacheRead, inputTotal)
@@ -2180,7 +2190,7 @@ export class SessionBridgeManager {
     }
 
     if (kind === "usage_update") {
-      if (typeof update.used === "number" && Number.isFinite(update.used) && update.used >= 0) {
+      if (typeof update.used === "number" && Number.isFinite(update.used) && update.used > 0) {
         s.lastContextUsed = update.used
       }
       return
