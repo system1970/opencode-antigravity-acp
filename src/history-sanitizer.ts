@@ -11,6 +11,15 @@ export const UNSAFE_INTERNAL_SIGNATURE = /\bsession_move\b|tools\.opencode\./i
 export const API_ERROR_ABORT_PATTERN =
   /API error \(attempt \d+\)|RESOURCE_EXHAUSTED|Individual quota reached|\(code 429\)|\(code 403\)|PERMISSION_DENIED/i
 
+/**
+ * Narrower pattern for streamed `agent_message_chunk` text: matches only `agy`'s
+ * own retry-banner prefix at the start of a chunk (e.g.
+ * `⚠ API error (attempt 1): RESOURCE_EXHAUSTED (code 429)`), never ordinary
+ * assistant prose or code quoting error constants like `(code 429)` or
+ * `PERMISSION_DENIED`.
+ */
+export const STREAMED_API_ERROR_PATTERN = /^\s*(?:⚠\uFE0F?[ \t]*)?API error \(attempt \d+\):/i
+
 const ALLOWED_INSTRUCTION_KEYS = new Set([
   "core/instructions",
   "core/skill-guidance",
@@ -773,16 +782,16 @@ export function isSyntheticRestartAfterError(prompt: LanguageModelV3Prompt): boo
   for (let i = nonSystem.length - 2; i >= 0; i--) {
     const msg = nonSystem[i]
     if (msg.role !== "assistant") continue
-    const assistantText = msg.content
+    const textParts = msg.content
       .filter(
         (p): p is { type: "text"; text: string } =>
           p.type === "text" && typeof p.text === "string",
       )
       .map((p) => p.text)
-      .join("\n")
-    return (
-      assistantText.includes("Antigravity ACP halted") ||
-      API_ERROR_ABORT_PATTERN.test(assistantText)
+    return textParts.some(
+      (part) =>
+        part.includes("Antigravity ACP halted") ||
+        part.split(/\r?\n/).some((line) => STREAMED_API_ERROR_PATTERN.test(line)),
     )
   }
 

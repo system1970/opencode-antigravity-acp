@@ -29,6 +29,7 @@ import { logNativeTool } from "./debug-tools-log.js"
 import {
   ACP_PROVIDER_ID,
   API_ERROR_ABORT_PATTERN,
+  STREAMED_API_ERROR_PATTERN,
   buildTextOnlyHandoffPromptBlocks,
   buildThinAcpPromptBlocks,
   extractToolResultsFromPrompt,
@@ -2221,9 +2222,10 @@ export class SessionBridgeManager {
       const text = (update.content as any)?.text
       if (typeof text !== "string" || text.length === 0) return
 
-      if (API_ERROR_ABORT_PATTERN.test(text)) {
+      if (STREAMED_API_ERROR_PATTERN.test(text)) {
         turn.abortedOnApiError = true
-        if (isGlobalBreakerError(text)) {
+        const bannerLine = text.trimStart().split(/\r?\n/, 1)[0] ?? text
+        if (isGlobalBreakerError(bannerLine)) {
           // Fatal/auth-level: trip the global breaker and tear the session down.
           const rec = this.tripCircuitBreaker(text, "global")
           s.lastError = rec.reason

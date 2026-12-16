@@ -19,6 +19,7 @@ import {
 import {
   ACP_PROVIDER_ID,
   API_ERROR_ABORT_PATTERN,
+  STREAMED_API_ERROR_PATTERN,
   TEXT_ONLY_HANDOFF_HEADER,
   UNSAFE_INTERNAL_SIGNATURE,
   buildTextOnlyHandoffPromptBlocks,
@@ -664,6 +665,94 @@ describe("History sanitizer & cross-model context handoff", () => {
       true,
     )
     expect(API_ERROR_ABORT_PATTERN.test("Normal response chunk")).toBe(false)
+
+    expect(STREAMED_API_ERROR_PATTERN.test("⚠ API error (attempt 1): RESOURCE_EXHAUSTED (code 429)")).toBe(true)
+    expect(STREAMED_API_ERROR_PATTERN.test("⚠️ API error (attempt 1): RESOURCE_EXHAUSTED (code 429)")).toBe(true)
+    expect(STREAMED_API_ERROR_PATTERN.test("API error (attempt 2): Individual quota reached")).toBe(true)
+    expect(STREAMED_API_ERROR_PATTERN.test("Partial output\n⚠ API error (attempt 1): PERMISSION_DENIED (code 403)")).toBe(false)
+    expect(STREAMED_API_ERROR_PATTERN.test("Returns RESOURCE_EXHAUSTED (code 429) or PERMISSION_DENIED (code 403).")).toBe(false)
+    expect(STREAMED_API_ERROR_PATTERN.test("Logs may say API error (attempt 1): when retrying.")).toBe(false)
+  })
+
+  test("streamed prose quoting 429/403 does not abort, while retry banners and RPC errors still halt", async () => {
+    async function runStream(
+      sessionID: string,
+      promptImpl: (sid: string, onUpdate?: (sid: string, u: AcpSessionUpdate) => void) => Promise<any>,
+    ) {
+      let cancels = 0
+      let kills = 0
+      const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
+        createProc: ({ onUpdate }) =>
+          ({
+            isClosed: false,
+            initialize: async () => ({}),
+            authenticate: async () => ({}),
+            newSession: async () => ({ sessionId: `acp-${sessionID}` }),
+            resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
+            setModel: async () => {},
+            setMode: async () => {},
+            setConfigOption: async () => {},
+            closeSession: async () => {},
+            notifyCancel: () => { cancels++ },
+            killImmediate: () => { kills++ },
+            cancel: async () => {},
+            prompt: (sid: string) => promptImpl(sid, onUpdate),
+            dispose: async () => {},
+          }) as any,
+      })
+      try {
+        const res = await bridge.createLanguageModel("gemini-4-neon").doStream({
+          prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
+          headers: { "x-opencode-session-id": sessionID },
+        } as any)
+        const parts = await readAllParts(res.stream)
+        return {
+          text: parts.filter((p) => p.type === "text-delta").map((p) => p.delta).join(""),
+          finishRaw: parts.find((p) => p.type === "finish")?.finishReason?.raw,
+          cooldownUntil: bridge.getState(sessionID).cooldownUntil,
+          cancels,
+          kills,
+        }
+      } finally {
+        await bridge.disposeAll()
+      }
+    }
+
+    const prose =
+      "Handle RESOURCE_EXHAUSTED (code 429), Individual quota reached, and PERMISSION_DENIED (code 403).\n  API error (attempt 1): example log"
+    const ok = await runStream("prose", async (sid, onUpdate) => {
+      onUpdate?.(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: prose } })
+      return { stopReason: "end_turn" }
+    })
+    expect(ok).toEqual({ text: prose, finishRaw: "end_turn", cooldownUntil: null, cancels: 0, kills: 0 })
+
+    const banner429 = await runStream("banner-429", async (sid, onUpdate) => {
+      onUpdate?.(sid, {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "⚠️ API error (attempt 1): RESOURCE_EXHAUSTED (code 429)" },
+      })
+      return { stopReason: "cancelled" }
+    })
+    expect(banner429.finishRaw).toBe("quota_cooldown")
+    expect(banner429.cancels).toBe(1)
+    expect(banner429.cooldownUntil).toBeGreaterThan(Date.now())
+
+    const banner403 = await runStream("banner-403", async (sid, onUpdate) => {
+      onUpdate?.(sid, {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "⚠ API error (attempt 1): PERMISSION_DENIED (code 403)" },
+      })
+      return { stopReason: "cancelled" }
+    })
+    expect(banner403.finishRaw).toBe("api_error_halted")
+    expect(banner403.kills).toBe(1)
+    expect(banner403.cooldownUntil).toBeGreaterThan(Date.now())
+
+    const rpcErr = await runStream("rpc-429", async () => {
+      throw new Error("RESOURCE_EXHAUSTED (code 429)")
+    })
+    expect(rpcErr.finishRaw).toBe("quota_cooldown")
+    expect(rpcErr.cooldownUntil).toBeGreaterThan(Date.now())
   })
 
   test("thin prompt blocks send ONLY the raw latest human prompt (zero replay)", () => {
@@ -1640,6 +1729,40 @@ describe("History sanitizer & cross-model context handoff", () => {
         },
       ] as any),
     ).toBe(true)
+
+    expect(
+      isSyntheticRestartAfterError([
+        {
+          role: "assistant",
+          content: [
+            { type: "text", text: "Partial answer" },
+            { type: "text", text: "⚠ API error (attempt 1): RESOURCE_EXHAUSTED (code 429)" },
+          ],
+        },
+        {
+          role: "user",
+          content: [{ type: "text", text: "The server restarted while you were working. Continue." }],
+        },
+      ] as any),
+    ).toBe(true)
+
+    expect(
+      isSyntheticRestartAfterError([
+        {
+          role: "assistant",
+          content: [
+            {
+              type: "text",
+              text: "Handle RESOURCE_EXHAUSTED (code 429) and PERMISSION_DENIED (code 403) without retrying.",
+            },
+          ],
+        },
+        {
+          role: "user",
+          content: [{ type: "text", text: "The server restarted while you were working. Continue." }],
+        },
+      ] as any),
+    ).toBe(false)
 
     const nonAcpMsgs = [
       {
