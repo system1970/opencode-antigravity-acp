@@ -3153,8 +3153,9 @@ describe("Antigravity questions via OpenCode's question tool", () => {
 describe("Auxiliary session hooks, fallback title, parameterized data: URIs", () => {
   type Reg = { name: string; fn: (input: any) => any; opts?: any }
 
-  async function withPluginHooks(body: (regs: Reg[]) => Promise<void>) {
+  async function withPluginHooks(body: (regs: Reg[], rpc: any) => Promise<void>) {
     const regs: Reg[] = []
+    let rpc: any
     const ctx: any = {
       ...makeMockCtx(),
       session: {
@@ -3164,19 +3165,38 @@ describe("Auxiliary session hooks, fallback title, parameterized data: URIs", ()
       },
       provider: { transform: () => Effect.void, reload: () => Effect.void },
       aisdk: { hook: () => Effect.void },
-      rpc: { register: () => Effect.void },
+      rpc: { register: (_schema: unknown, handlers: any) => (rpc = handlers, Effect.void) },
       event: { subscribe: () => Stream.empty },
     }
     await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
           yield* (plugin as any).effect(ctx)
-          yield* Effect.promise(() => body(regs))
+          yield* Effect.promise(() => body(regs, rpc))
         }),
       ),
     )
     resetSharedCatalogForTests()
   }
+
+  test("warmSession RPC reads state without starting a session or a spare worker", async () => {
+    const proto = SessionBridgeManager.prototype as any
+    const { ensureAcpSession, ensureWarmSpare } = proto
+    let starts = 0
+    proto.ensureAcpSession = proto.ensureWarmSpare = async () => { starts++ }
+    try {
+      await withPluginHooks(async (_, rpc) => {
+        for (const input of [{ sessionID: "ses-tab" }, { sessionID: "" }, {}]) {
+          const sessionID = input.sessionID ?? ""
+          const state = await Effect.runPromise(rpc.warmSession(input))
+          expect(state).toEqual(await Effect.runPromise(rpc.getState({ sessionID })))
+        }
+        expect(starts).toBe(0)
+      })
+    } finally {
+      Object.assign(proto, { ensureAcpSession, ensureWarmSpare })
+    }
+  })
 
   const unscoped = (regs: Reg[], name: string) => regs.filter((r) => r.name === name && !r.opts)
 
