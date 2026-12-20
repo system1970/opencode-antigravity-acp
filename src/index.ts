@@ -206,7 +206,8 @@ export default Plugin.define({
         },
         warmSession: (input) => {
           const { sessionID } = input as { sessionID?: string }
-          return Effect.promise(() => bridge.warmSession(sessionID))
+          // Older GUIs call this on tab/model changes. Start ACP only on a real turn.
+          return Effect.sync(() => bridge.getState(sessionID ?? ""))
         },
         reloadModels: () =>
           Effect.gen(function* () {
