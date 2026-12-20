@@ -450,6 +450,20 @@ export interface AcpAuthenticateParams {
   readonly apiKey?: string
 }
 
+// Workers have separate stdio connections, but share the host's browser.
+// Keep the gate across plugin reloads and independent bridge instances.
+const oauthKey = Symbol.for("opencode-antigravity-acp.oauth-personal")
+const host = globalThis as typeof globalThis & {
+  [oauthKey]?: { inFlight: boolean; retryAt: number }
+}
+const personalOAuth = (host[oauthKey] ??= { inFlight: false, retryAt: 0 })
+const OAUTH_FAILURE_COOLDOWN_MS = 15_000
+
+export function resetPersonalOAuthForTests(): void {
+  personalOAuth.inFlight = false
+  personalOAuth.retryAt = 0
+}
+
 const OAUTH_COLLIDING_ENV_KEYS = [
   "GEMINI_API_KEY",
   "GOOGLE_API_KEY",
@@ -950,13 +964,28 @@ export class AcpProcess {
     if (params?.apiKey) {
       payload._meta = { apiKey: params.apiKey }
     }
+    const interactive = methodId === "oauth-personal"
+    if (interactive) {
+      if (personalOAuth.inFlight) {
+        throw new Error("Antigravity OAuth sign-in is in progress. Finish signing in, then retry.")
+      }
+      const remaining = personalOAuth.retryAt - Date.now()
+      if (remaining > 0) {
+        throw new Error(`Antigravity OAuth sign-in recently failed. Please retry in ${Math.ceil(remaining / 1000)}s.`)
+      }
+      personalOAuth.retryAt = 0
+      personalOAuth.inFlight = true
+    }
     try {
       return await this.request("authenticate", payload, 10_000)
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       if (/Method not found|Unsupported client method|-32601/.test(msg)) return undefined
       if (/already (authenticated|logged in|signed in)/i.test(msg)) return undefined
+      if (interactive) personalOAuth.retryAt = Date.now() + OAUTH_FAILURE_COOLDOWN_MS
       throw err
+    } finally {
+      if (interactive) personalOAuth.inFlight = false
     }
   }
 
