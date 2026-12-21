@@ -40,7 +40,7 @@ This plugin follows the same official-harness architecture used by tools like **
 | :--- | :--- | :--- |
 | **Auth & headers** | Extracts OAuth tokens; spoofs IDE/API headers | None — spawns your local signed-in `agy acp` binary directly + official `authenticate` |
 | **Protocol** | Unofficial private HTTP API emulation | Official stdio JSON-RPC Agent Client Protocol (`agy acp --stdio --process-per-session`) |
-| **Prompt injection** | Raw outer-harness system prompts / tool schemas leak upstream | Zero system injection — `input.system = []`, no `<workspace_tools_bridge>` / `<workspace_context>` (tool schemas never injected; `input.tools` reduced to `question` in Pure ACP opt-out, allowlist preserved in Code Mode default only for `mcp_oc_*` round-trips) — unless you create a [preamble file](#optional-preamble), which is prepended to the first prompt as a user-supplied prompt block. |
+| **Prompt injection** | Raw outer-harness system prompts / tool schemas leak upstream | `input.system = []`; tool schemas stay out of the prompt. The first prompt can include the [Code Mode shell hint](#opencode-shell-code-mode) and a [user preamble](#optional-preamble). |
 | **History replay** | Replays foreign model turns verbatim (incl. tool calls) | Never replays tool/reasoning state — cross-model switches send a plain-text-only handoff (`[Historical user/assistant]`, 16k cap) + latest prompt |
 | **429 / Quota error handling** | Often retries repeatedly in tight loops | Fail-fast circuit breaker halts on attempt #1 and trips a 60s persisted cooldown |
 
@@ -48,7 +48,7 @@ This plugin follows the same official-harness architecture used by tools like **
 
 ## Features
 
-- **Seamless cross-model & fast same-process switching (T3-Code-style `create_with_handoff`):** switch freely between Antigravity ACP and normal OpenCode models—or between different Antigravity models on the same `agy acp` process—in the same session with no lock-outs and no lost context. By default, the normal ACP-to-ACP flow sends only the raw latest human prompt + image attachments via `buildThinAcpPromptBlocks`. Switching models or returning from normal-model turns starts a fresh `agy acp` session (`session/new`) and restores the earlier conversation via a plain-text-only handoff (`buildTextOnlyHandoffPromptBlocks`: ONLY `[Historical user]` / `[Historical assistant]` text, 16k cap, dropping all reasoning, tool calls, tool results, schemas, todos, approvals) followed by the latest prompt. No tool/reasoning replay, ever. Toggling ACP modes reconnects automatically with the same seamless restore.
+- **Seamless cross-model & fast same-process switching (T3-Code-style `create_with_handoff`):** switch freely between Antigravity ACP and normal OpenCode models—or between different Antigravity models on the same `agy acp` process—in the same session with no lock-outs and no lost context. Follow-up turns send the latest human prompt + image attachments via `buildThinAcpPromptBlocks`. Switching models or returning from normal-model turns starts a fresh `agy acp` session (`session/new`) and restores the earlier conversation via a plain-text-only handoff (`buildTextOnlyHandoffPromptBlocks`: ONLY `[Historical user]` / `[Historical assistant]` text, 16k cap, dropping all reasoning, tool calls, tool results, schemas, todos, approvals) followed by the latest prompt. No tool/reasoning replay, ever. Toggling ACP modes reconnects automatically with the same seamless restore.
 - **Code Mode by default + Pure ACP opt-out:** attaches only the single `oc` Code Mode MCP server (`execute`, `subagent`, etc.) without injecting tool schemas (switch via the ACP popover: `+ Code Mode` vs `Pure ACP`). Pure ACP opt-out uses `mcpServers: []` (zero bridged MCPs, 100% native `agy acp`).
 - **Native tool cards:** known `agy` tools use [OpenCode display names and fields](#native-tool-names) in either ACP mode; `agy` still executes them.
 - **Accurate token & context usage reporting:** tracks live `usage_update` context size and per-turn token usage (preserving usage on interrupts and isolating turns cleanly).
@@ -65,7 +65,7 @@ This plugin follows the same official-harness architecture used by tools like **
 ### Built-in Guardrails
 
 1. **Zero token extraction / zero spoofing:** Never reads Antigravity auth databases or modifies official `agy` headers or binaries.
-2. **Zero outer-harness injection:** Outer `system` instructions are always cleared (`input.system = []`) for ACP models. Pure ACP opt-out reduces `input.tools` to OpenCode's `question` tool, used only to answer `ask_question`; the Code Mode default preserves the `input.tools` allowlist only so `mcp_oc_*` round-trips are permitted (tool schemas are never injected either way). No `appendSystemPrompt` is ever passed to `session/new` / `session/resume`. By default, `session/prompt` contains the latest human prompt and attachments, with a plain-text history handoff when needed — unless you create a [preamble file](#optional-preamble), which is prepended to the first prompt.
+2. **ACP prompt contents:** Outer `system` instructions are always cleared (`input.system = []`) for ACP models. Pure ACP opt-out reduces `input.tools` to OpenCode's `question` tool, used only to answer `ask_question`; the Code Mode default preserves the `input.tools` allowlist for MCP round-trips. No tool schemas or `appendSystemPrompt` are injected. The first prompt includes the [shell hint](#opencode-shell-code-mode) when available, followed by any [user preamble](#optional-preamble), a plain-text history handoff when needed, and the latest human prompt and attachments.
 3. **No tool/reasoning replay:** Cross-model switches carry over ONLY plain-text `[Historical user]` / `[Historical assistant]` turns (16k cap). Reasoning, tool calls/results, schemas, todos, and approvals are dropped — Antigravity always owns a clean native session after a switch.
 4. **Fail-fast attempt-1 circuit breaker:** Detects upstream API/quota errors (`RESOURCE_EXHAUSTED`, `code 429`, `code 403`, `PERMISSION_DENIED`, `API error (attempt N)`), cancels/kills `agy acp` immediately, trips a persisted 60-second cooldown, and suppresses automatic replay after server restarts.
 5. **Clean plugin disable / reload:** Disposing mid-turn terminates the AI SDK stream cleanly without emitting retryable error chunks so OpenCode doesn't enter retry loops.
@@ -128,6 +128,35 @@ When an **Antigravity (ACP)** model is active, an **`ACP`** pill appears above t
 
 ---
 
+## OpenCode shell (Code Mode)
+
+Code Mode exposes `oc/shell` by default when OpenCode provides `shell`.
+**Commands can run outside the Antigravity sandbox.** Review your OpenCode `shell` permissions before use.
+To disable the shell bridge and its hint while keeping other Code Mode tools, set `bridgeNativeTools` to `[]`:
+
+```json
+{
+  "plugins": [
+    { "package": "opencode-antigravity-acp", "options": { "bridgeNativeTools": [] } }
+  ]
+}
+```
+
+In a new Code Mode session, try: **Run `sleep 30` and report its exit code.**
+Press **Ctrl+B** while it runs, then select the command in the **Shell** tab and press **Enter** to view output.
+
+When `oc/shell` is available, the plugin adds a short instruction to the first ACP prompt, before any user preamble.
+It asks the agent to prefer `oc/shell`, start in the foreground by default and stop if denied or unavailable.
+No `AGENTS.md` changes are needed. This is a preference: `agy` can still choose `run_command`.
+Only `oc/shell` commands get OpenCode controls. Set `ANTIGRAVITY_ACP_PREAMBLE=off` to keep the tool available without the hint or file preamble.
+
+The option defaults to `["shell"]`. Only `shell` is supported. Pure ACP stays unchanged.
+Both the OpenCode Plan agent and ACP Plan mode hide and block `oc/shell`. When shell availability changes,
+the next turn refreshes the ACP session and its cached tool list. Returning to Build with the shell available restores the hint.
+OpenCode runs bridged commands with its own shell permissions and returns the tool result to Antigravity.
+In Ask or Accept edits mode, you may see two prompts: one for the ACP request and one for the OpenCode `shell` rule.
+These checks are independent. The bridge only selects one-time ACP approvals or refusals for `oc/shell`.
+
 ## Native tool names
 
 Known `agy` tool calls show as native OpenCode cards by default. Only the displayed names and inputs change: `agy` still executes the tools and handles permissions. Unknown names with no recognized kind fall back to `acp_<name>` with raw inputs. Set `ANTIGRAVITY_ACP_NATIVE_TOOLS=off` to use legacy names and raw inputs for all native calls.
@@ -171,7 +200,7 @@ Set these in the environment of the process that loads the plugin.
 | Variable | Behavior |
 | :--- | :--- |
 | `ANTIGRAVITY_ACP_NATIVE_TOOLS` | On by default; `off` restores `acp_<name>` and raw inputs. |
-| `ANTIGRAVITY_ACP_PREAMBLE` | `off` disables the preamble, even if a file is configured. Otherwise a populated file is required. |
+| `ANTIGRAVITY_ACP_PREAMBLE` | `off` disables both the file preamble and the Code Mode shell hint. |
 | `ANTIGRAVITY_ACP_PREAMBLE_FILE` | Overrides `~/.config/opencode/antigravity-acp-preamble.md`. |
 | `ANTIGRAVITY_ACP_DEBUG_TOOLS` | Only `1` enables logging. |
 | `ANTIGRAVITY_ACP_DEBUG_TOOLS_FILE` | Overrides `antigravity-acp-toolcalls.jsonl` in the OS temporary directory. |
