@@ -1,0 +1,8 @@
+#:schema ../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
+id = "antigravity-acp"
+name = "Antigravity ACP"
+version = "0.2.2"
+description = "ACP controls for Antigravity: approval mode, ACP mode, model reload, and live session status."
+contract = "1.22"
+entry = "init.ts"
+capabilities = ["server-rpc"]
