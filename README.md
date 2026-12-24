@@ -74,7 +74,7 @@ This plugin follows the same official-harness architecture used by tools like **
 
 - **Not zero-risk:** Every request runs against your real Antigravity account and shares your Antigravity usage quota. Upstream terms of service, rate limits, or `agy acp` flags can change at Google's discretion.
 - **Local CLI requirement:** Requires `agy` installed and authenticated on your machine.
-- **GUI surface stability:** The Desktop popover uses OpenCode v2's `gui-experimental` API (`@opencode/plugin/gui`), which is marked experimental by OpenCode and may evolve in future OpenCode releases.
+- **GUI surface stability:** The Desktop popover uses OpenCode v2's Psychoscript GUI plugin API (`gui/plugin.toml` + `plugin.defineWindow`), which is currently experimental and may evolve in future OpenCode releases.
 
 ---
 
@@ -99,7 +99,7 @@ opencode service restart
 
 ### Option 2: Clone into OpenCode's Auto-Discovered Plugin Folder
 
-OpenCode v2 automatically discovers local plugins placed under `~/.config/opencode/plugins/` (no build step required — the compiled `dist/gui-experimental.cjs` bundle is included):
+OpenCode v2 automatically discovers local plugins placed under `~/.config/opencode/plugins/` (the GUI is shipped as a `gui/plugin.toml` Psychoscript entry; no GUI build step required):
 
 ```bash
 git clone https://github.com/system1970/opencode-antigravity-acp ~/.config/opencode/plugins/opencode-antigravity-acp
@@ -182,7 +182,6 @@ Set these in the environment of the process that loads the plugin.
 bun install
 bun run typecheck
 bun test
-bun run build
 ```
 
 ## Contributing & Security
