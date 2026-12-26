@@ -3336,6 +3336,27 @@ describe("Auxiliary session hooks, fallback title, parameterized data: URIs", ()
       }
     })
 
+    test("ignores session_info_update titles when ANTIGRAVITY_ACP_TITLE_SYNC=off", async () => {
+      const prev = process.env.ANTIGRAVITY_ACP_TITLE_SYNC
+      process.env.ANTIGRAVITY_ACP_TITLE_SYNC = "off"
+      try {
+        for (const current of [DEFAULT_TITLE, undefined] as const) {
+          const { bridge, applied, attempts, runTurn, settled } = makeTitleBridge({
+            currentTitle: () => current,
+            updates: ["Agy Title"],
+          })
+          await runTurn("ses-title-off")
+          await settled("ses-title-off")
+          expect(attempts).toEqual([])
+          expect(applied).toEqual([])
+          await bridge.disposeAll()
+        }
+      } finally {
+        if (prev === undefined) delete process.env.ANTIGRAVITY_ACP_TITLE_SYNC
+        else process.env.ANTIGRAVITY_ACP_TITLE_SYNC = prev
+      }
+    })
+
     test("a failed title update is retried by the next identical suggestion", async () => {
       let fail = true
       const { bridge, applied, attempts, runTurn, settled } = makeTitleBridge({

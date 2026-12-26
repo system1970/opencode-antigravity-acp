@@ -171,6 +171,7 @@ Set these in the environment of the process that loads the plugin.
 | Variable | Behavior |
 | :--- | :--- |
 | `ANTIGRAVITY_ACP_NATIVE_TOOLS` | On by default; `off` restores `acp_<name>` and raw inputs. |
+| `ANTIGRAVITY_ACP_TITLE_SYNC` | On by default (replaces only OpenCode's placeholder title); `off` disables syncing `agy acp` `session_info_update` titles. |
 | `ANTIGRAVITY_ACP_PREAMBLE` | `off` disables the preamble, even if a file is configured. Otherwise a populated file is required. |
 | `ANTIGRAVITY_ACP_PREAMBLE_FILE` | Overrides `~/.config/opencode/antigravity-acp-preamble.md`. |
 | `ANTIGRAVITY_ACP_DEBUG_TOOLS` | Only `1` enables logging. |
