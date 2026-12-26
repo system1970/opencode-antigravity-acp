@@ -2148,6 +2148,7 @@ export class SessionBridgeManager {
   private handleAcpUpdate(s: BridgeSession, update: AcpSessionUpdate): void {
     const kind = update.sessionUpdate
     if (kind === "session_info_update" && typeof update.title === "string" && update.title.trim()) {
+      if (process.env.ANTIGRAVITY_ACP_TITLE_SYNC === "off") return
       const title = update.title.trim()
       if (s.lastTitleSent !== title && !s.titleUpdating) {
         // Only replace OpenCode's placeholder title, never one the user set, and remember the
