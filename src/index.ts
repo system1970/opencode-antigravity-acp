@@ -42,16 +42,20 @@ function buildModelEntries(models: readonly AcpDiscoveredModel[], bridgeGenerati
   }))
 }
 
+const TITLE_PROMPT_MESSAGE_RE = /<message>([\s\S]*?)<\/message>/
+const RETITLE_PROMPT_RE = /\nCurrent title:[\s\S]*Reply with only a different title\./
+
 function summarizeTitleFromMessages(messages: readonly any[]): string | undefined {
   let hasNonTextUserPart = false
   for (const msg of messages) {
     if (msg?.role !== "user" || !Array.isArray(msg.content)) continue
-    const text = msg.content
+    const rawText = msg.content
       .filter((p: any) => p?.type === "text" && typeof p.text === "string")
       .map((p: any) => p.text)
       .join(" ")
-      .replace(/\s+/g, " ")
-      .trim()
+    if (RETITLE_PROMPT_RE.test(rawText)) return ""
+    const wrapped = TITLE_PROMPT_MESSAGE_RE.exec(rawText)
+    const text = (wrapped ? wrapped[1] : rawText).replace(/\s+/g, " ").trim()
     if (text) return text.length > 60 ? `${text.slice(0, 57)}...` : text
     if (msg.content.some((p: any) => p?.type !== "text")) hasNonTextUserPart = true
   }
@@ -176,7 +180,7 @@ export default Plugin.define({
           Effect.sync(() => {
             if (input.result) return
             const derived = summarizeTitleFromMessages(input.messages as any[])
-            if (derived) input.result = derived
+            if (derived !== undefined) input.result = derived
           }),
         { providerID: ACP_PROVIDER_ID as any },
       )

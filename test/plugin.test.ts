@@ -3244,6 +3244,98 @@ describe("Auxiliary session hooks, fallback title, parameterized data: URIs", ()
     })
   })
 
+  test("title: unwraps OpenCode's <message>...</message> prompt wrapper", async () => {
+    await withPluginHooks(async (regs) => {
+      const scoped = regs.find((r) => r.name === "title" && r.opts?.providerID === ACP_PROVIDER_ID)!
+
+      const wrapped: any = {
+        model: { providerID: ACP_PROVIDER_ID },
+        messages: [
+          {
+            role: "user",
+            content: [
+              {
+                type: "text",
+                text: "Here is the first message of the conversation:\n\n<message>\nFix the login\n  redirect bug\n</message>\n\nGenerate a short title.",
+              },
+            ],
+          },
+        ],
+      }
+      await Effect.runPromise(scoped.fn(wrapped))
+      expect(wrapped.result).toBe("Fix the login redirect bug")
+
+      const longInner = "Investigate why OpenCode sessions are renamed after upgrading to v2.6.7"
+      const longWrapped: any = {
+        model: { providerID: ACP_PROVIDER_ID },
+        messages: [
+          {
+            role: "user",
+            content: [
+              {
+                type: "text",
+                text: `Here is the first message of the conversation:\n\n<message>\n${longInner}\n</message>\n\nGenerate a short title.`,
+              },
+            ],
+          },
+        ],
+      }
+      await Effect.runPromise(scoped.fn(longWrapped))
+      expect(longWrapped.result).toBe(`${longInner.slice(0, 57)}...`)
+
+      const emptyWrapped: any = {
+        model: { providerID: ACP_PROVIDER_ID },
+        messages: [
+          {
+            role: "user",
+            content: [
+              {
+                type: "text",
+                text: "Here is the first message of the conversation:\n\n<message>\n   \n</message>\n\nGenerate a short title.",
+              },
+            ],
+          },
+        ],
+      }
+      await Effect.runPromise(scoped.fn(emptyWrapped))
+      expect(emptyWrapped.result).toBeUndefined()
+
+      const retitleConversation: any = {
+        model: { providerID: ACP_PROVIDER_ID },
+        messages: [
+          {
+            role: "user",
+            content: [
+              {
+                type: "text",
+                text: "<conversation>\nUser: Fix the login bug\n</conversation>\n\nCurrent title: Fix the login bug\nReply with only a different title.",
+              },
+            ],
+          },
+        ],
+      }
+      await Effect.runPromise(scoped.fn(retitleConversation))
+      expect(retitleConversation.result).toBe("")
+
+      const retitleMessage: any = {
+        model: { providerID: ACP_PROVIDER_ID },
+        messages: [
+          {
+            role: "user",
+            content: [
+              {
+                type: "text",
+                text: "<message>\nFix the login bug\n</message>\n\nCurrent title: Fix the login bug\nReply with only a different title.",
+              },
+            ],
+          },
+        ],
+      }
+      await Effect.runPromise(scoped.fn(retitleMessage))
+      expect(retitleMessage.result).toBe("")
+    })
+  })
+
   test("data: URIs with several parameters are decoded; non-base64 and remote data stay placeholders", () => {
     const prompt: any = [
       {
