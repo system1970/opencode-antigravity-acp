@@ -91,6 +91,15 @@ export interface AcpMcpServerHttp {
   readonly headers?: ReadonlyArray<{ readonly name: string; readonly value: string }>
 }
 
+export interface AcpMcpServerStdio {
+  readonly name: string
+  readonly command: string
+  readonly args: readonly string[]
+  readonly env: ReadonlyArray<{ readonly name: string; readonly value: string }>
+}
+
+export type AcpMcpServer = AcpMcpServerHttp | AcpMcpServerStdio
+
 export interface AcpPermissionOption {
   readonly optionId: string
   readonly name?: string
@@ -889,7 +898,7 @@ export class AcpProcess {
 
   newSession(params: {
     readonly cwd: string
-    readonly mcpServers?: readonly AcpMcpServerHttp[]
+    readonly mcpServers?: readonly AcpMcpServer[]
   }): Promise<any> {
     const payload: any = {
       cwd: params.cwd,
@@ -901,7 +910,7 @@ export class AcpProcess {
   resumeSession(params: {
     readonly sessionId: string
     readonly cwd: string
-    readonly mcpServers?: readonly AcpMcpServerHttp[]
+    readonly mcpServers?: readonly AcpMcpServer[]
   }): Promise<any> {
     const payload: any = {
       sessionId: params.sessionId,

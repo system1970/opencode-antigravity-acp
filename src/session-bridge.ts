@@ -1,3 +1,5 @@
+import { existsSync, readFileSync } from "node:fs"
+import { join } from "node:path"
 import type {
   LanguageModelV3,
   LanguageModelV3CallOptions,
@@ -19,6 +21,8 @@ import {
   type AcpDiscoveredModel,
   type AcpElicitationRequestParams,
   type AcpElicitationResponse,
+  type AcpMcpServer,
+  type AcpMcpServerStdio,
   type AcpPermissionOutcome,
   type AcpPermissionRequestParams,
   type AcpProcessOptions,
@@ -46,6 +50,59 @@ import {
 
 /** OpenCode's built-in tool that asks the user questions. */
 const OPENCODE_QUESTION_TOOL = "question"
+
+function stripJsonc(raw: string): string {
+  // Remove // and /* */ comments outside string literals, then trailing commas.
+  const withoutComments = raw.replace(
+    /("(?:\\.|[^"\\])*")|\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g,
+    (match, str) => (str ? str : ""),
+  )
+  return withoutComments.replace(/,\s*([}\]])/g, "$1")
+}
+
+function loadLocalMcpServersForCwd(cwd: string): AcpMcpServerStdio[] {
+  if (!cwd) return []
+  const candidates = [join(cwd, "opencode.jsonc"), join(cwd, "opencode.json")]
+  const cfgPath = candidates.find((p) => existsSync(p))
+  if (!cfgPath) return []
+  try {
+    const parsed = JSON.parse(stripJsonc(readFileSync(cfgPath, "utf8")))
+    const rawServers =
+      parsed?.mcp?.servers && typeof parsed.mcp.servers === "object"
+        ? parsed.mcp.servers
+        : parsed?.mcp && typeof parsed.mcp === "object"
+          ? parsed.mcp
+          : null
+    if (!rawServers) return []
+    const out: AcpMcpServerStdio[] = []
+    for (const [name, entry] of Object.entries(rawServers)) {
+      if (!name || name === "oc" || !entry || typeof entry !== "object") continue
+      const cfg = entry as Record<string, unknown>
+      if (cfg.type !== "local" || cfg.enabled === false) continue
+      if (!Array.isArray(cfg.command) || cfg.command.length === 0) continue
+      const cmdParts = cfg.command.filter((p): p is string => typeof p === "string")
+      if (cmdParts.length === 0) continue
+      const envObj =
+        cfg.environment && typeof cfg.environment === "object"
+          ? (cfg.environment as Record<string, unknown>)
+          : undefined
+      const env = envObj
+        ? Object.entries(envObj)
+            .filter(([, v]) => typeof v === "string")
+            .map(([k, v]) => ({ name: k, value: v as string }))
+        : []
+      out.push({
+        name,
+        command: cmdParts[0],
+        args: cmdParts.slice(1),
+        env,
+      })
+    }
+    return out
+  } catch {
+    return []
+  }
+}
 
 export type AcpMode = "auto" | "accept-edits" | "default" | "plan"
 
@@ -1410,7 +1467,7 @@ export class SessionBridgeManager {
           try {
             relayUrl = s.codeModeEnabled ? this.mcpRelay.urlForSession(s.sessionID) : ""
           } catch {}
-          const mcpServers = s.codeModeEnabled
+          const mcpServers: AcpMcpServer[] = s.codeModeEnabled
             ? [
                 {
                   type: "http" as const,
@@ -1418,6 +1475,7 @@ export class SessionBridgeManager {
                   url: relayUrl,
                   headers: this.mcpRelay.authHeaders(),
                 },
+                ...loadLocalMcpServersForCwd(s.cwd),
               ]
             : []
           try {
@@ -1545,7 +1603,7 @@ export class SessionBridgeManager {
         throwIfStale()
         // Code Mode by default: attaches only the single 'oc' Code Mode MCP server.
         // Pure ACP opt-out uses zero bridged MCPs, 100% native agy acp.
-        const mcpServers = codeModeEnabled
+        const mcpServers: AcpMcpServer[] = codeModeEnabled
           ? [
               {
                 type: "http" as const,
@@ -1553,6 +1611,7 @@ export class SessionBridgeManager {
                 url: relayUrl,
                 headers: this.mcpRelay.authHeaders(),
               },
+              ...loadLocalMcpServersForCwd(s.cwd),
             ]
           : []
 
