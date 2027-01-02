@@ -37,6 +37,14 @@ test("real captured edit_file maps to edit", () => {
   })
 })
 
+test("real captured search_web maps to websearch", () => {
+  const raw = { query: "Agent Client Protocol ACP" }
+  expect(mapNativeTool("search_web", "search", raw)).toEqual({
+    toolName: "websearch",
+    input: { query: "Agent Client Protocol ACP" },
+  })
+})
+
 test("edit_file missing required Path falls back to acp_edit_file with raw input unchanged", () => {
   const raw = { Target: "foo", Replacement: "bar" }
   const result = mapNativeTool("edit_file", "edit", raw)

@@ -42,8 +42,10 @@ const examples = [
   ["list_dir", "read", { directoryPath: "/repo" }, "list", { path: "/repo" }],
   ["read_url_content", "fetch", { Url: "https://example.com" },
     "webfetch", { url: "https://example.com" }],
-  ["search_web", "search", { url: "https://example.com" },
-    "webfetch", { url: "https://example.com" }],
+  ["search_web", "search", { Query: "example" },
+    "websearch", { query: "example" }],
+  ["search_web", "fetch", { query: "Agent Client Protocol" },
+    "websearch", { query: "Agent Client Protocol" }],
   ["unnamed", "EXECUTE", { command_line: "pwd", title: "Directory", cwd: "/repo" },
     "bash", { command: "pwd", description: "Directory", workdir: "/repo" }],
   ["unnamed", "read", { file_path: "/repo/a", startLine: 1, endLine: 5 },
@@ -87,7 +89,7 @@ test("complete required fields omit raw input even with extra or partial optiona
 test("missing required fields fall back to acp_<name> with raw input unchanged", () => {
   const command = { WaitMsBeforeAsync: 1_000, toolSummary: "Print directory" }
   const edit = { Path: "/repo/a", Target: "before" }
-  const search = { Query: "example" }
+  const search = { url: "https://example.com" }
   const write = { TargetFile: "/repo/a" }
   expect(mapNativeTool("run_command", "execute", command)).toEqual({ toolName: "acp_run_command", input: command })
   expect(mapNativeTool("edit_file", "edit", edit)).toEqual({ toolName: "acp_edit_file", input: edit })
