@@ -43,7 +43,7 @@ const toolMappings: readonly ToolMapping[] = [
   },
   {
     names: ["edit_file", "replace_file_content", "multi_replace_file_content"], kind: "edit", toolName: "edit",
-    firstChunk: ["ReplacementChunks", "chunks"],
+    firstChunk: ["ReplacementChunks", "chunks", "Edits"],
     fields: {
       filePath: { aliases: ["TargetFile", "path"], required: true },
       oldString: { aliases: ["TargetContent", "old_string", "Target"], fromChunk: true, required: true },
