@@ -44,6 +44,11 @@ const examples = [
     "webfetch", { url: "https://example.com" }],
   ["search_web", "search", { url: "https://example.com" },
     "webfetch", { url: "https://example.com" }],
+  ["invoke_subagent", "other", {
+    TypeName: "research", Role: "Codebase Researcher", Prompt: "Audit the module", Model: "inherit",
+  }, "task", {
+    subagent_type: "research", description: "Codebase Researcher", prompt: "Audit the module",
+  }],
   ["unnamed", "EXECUTE", { command_line: "pwd", title: "Directory", cwd: "/repo" },
     "bash", { command: "pwd", description: "Directory", workdir: "/repo" }],
   ["unnamed", "read", { file_path: "/repo/a", startLine: 1, endLine: 5 },
@@ -88,10 +93,12 @@ test("missing required fields fall back to acp_<name> with raw input unchanged",
   const command = { WaitMsBeforeAsync: 1_000, toolSummary: "Print directory" }
   const edit = { Path: "/repo/a", Target: "before" }
   const search = { Query: "example" }
+  const subagent = { TypeName: "research", Prompt: "Audit the module" }
   const write = { TargetFile: "/repo/a" }
   expect(mapNativeTool("run_command", "execute", command)).toEqual({ toolName: "acp_run_command", input: command })
   expect(mapNativeTool("edit_file", "edit", edit)).toEqual({ toolName: "acp_edit_file", input: edit })
   expect(mapNativeTool("search_web", "fetch", search)).toEqual({ toolName: "acp_search_web", input: search })
+  expect(mapNativeTool("invoke_subagent", "other", subagent)).toEqual({ toolName: "acp_invoke_subagent", input: subagent })
   expect(mapNativeTool("write_to_file", "edit", write)).toEqual({ toolName: "acp_write_to_file", input: write })
 })
 
