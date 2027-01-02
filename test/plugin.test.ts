@@ -3220,6 +3220,45 @@ describe("Auxiliary session hooks, fallback title, parameterized data: URIs", ()
     })
   })
 
+  test("title: unwraps OpenCode's 'Here is the first message...' <message> wrapper", async () => {
+    await withPluginHooks(async (regs) => {
+      const scoped = regs.find((r) => r.name === "title" && r.opts?.providerID === ACP_PROVIDER_ID)!
+      const wrapped: any = {
+        model: { providerID: ACP_PROVIDER_ID },
+        messages: [
+          {
+            role: "user",
+            content: [
+              {
+                type: "text",
+                text: "Here is the first message of the conversation:\n<message>\n  Run a quick smoke test\n</message>\nGenerate a short title.",
+              },
+            ],
+          },
+        ],
+      }
+      await Effect.runPromise(scoped.fn(wrapped))
+      expect(wrapped.result).toBe("Run a quick smoke test")
+
+      const emptyWrapped: any = {
+        model: { providerID: ACP_PROVIDER_ID },
+        messages: [
+          {
+            role: "user",
+            content: [
+              {
+                type: "text",
+                text: "Here is the first message of the conversation:\n<message>   </message>",
+              },
+            ],
+          },
+        ],
+      }
+      await Effect.runPromise(scoped.fn(emptyWrapped))
+      expect(emptyWrapped.result).toBeUndefined()
+    })
+  })
+
   test("title: an image- or file-only first user message gets a local 'Attachment' title", async () => {
     await withPluginHooks(async (regs) => {
       const scoped = regs.find((r) => r.name === "title" && r.opts?.providerID === ACP_PROVIDER_ID)!
@@ -3333,6 +3372,79 @@ describe("Auxiliary session hooks, fallback title, parameterized data: URIs", ()
         await settled("ses-title-a")
         expect(applied).toEqual([...expected])
         await bridge.disposeAll()
+      }
+    })
+
+    test("ignores session_info_update titles when ANTIGRAVITY_ACP_TITLE_SYNC=off", async () => {
+      const prev = process.env.ANTIGRAVITY_ACP_TITLE_SYNC
+      process.env.ANTIGRAVITY_ACP_TITLE_SYNC = "off"
+      try {
+        for (const current of [DEFAULT_TITLE, undefined] as const) {
+          const { bridge, applied, attempts, runTurn, settled } = makeTitleBridge({
+            currentTitle: () => current,
+            updates: ["Agy Title"],
+          })
+          await runTurn("ses-title-off")
+          await settled("ses-title-off")
+          expect(attempts).toEqual([])
+          expect(applied).toEqual([])
+          await bridge.disposeAll()
+        }
+      } finally {
+        if (prev === undefined) delete process.env.ANTIGRAVITY_ACP_TITLE_SYNC
+        else process.env.ANTIGRAVITY_ACP_TITLE_SYNC = prev
+      }
+    })
+
+    test("sets the title only once when ANTIGRAVITY_ACP_TITLE_SYNC=once, including across resetSession", async () => {
+      const prev = process.env.ANTIGRAVITY_ACP_TITLE_SYNC
+      process.env.ANTIGRAVITY_ACP_TITLE_SYNC = "once"
+      try {
+        const { bridge, applied, attempts, runTurn, settled } = makeTitleBridge({
+          currentTitle: () => DEFAULT_TITLE,
+          updates: ["Initial Title", "Later Title", "After Reset Title"],
+        })
+        await runTurn("ses-title-once")
+        await settled("ses-title-once")
+        await runTurn("ses-title-once")
+        await settled("ses-title-once")
+        await bridge.resetSession("ses-title-once")
+        await runTurn("ses-title-once")
+        await settled("ses-title-once")
+        expect(attempts).toEqual(["Initial Title"])
+        expect(applied).toEqual(["Initial Title"])
+        await bridge.disposeAll()
+      } finally {
+        if (prev === undefined) delete process.env.ANTIGRAVITY_ACP_TITLE_SYNC
+        else process.env.ANTIGRAVITY_ACP_TITLE_SYNC = prev
+      }
+    })
+
+    test("ANTIGRAVITY_ACP_TITLE_SYNC=once retries after a failed initial update, then locks after success", async () => {
+      const prev = process.env.ANTIGRAVITY_ACP_TITLE_SYNC
+      process.env.ANTIGRAVITY_ACP_TITLE_SYNC = "once"
+      try {
+        let fail = true
+        const { bridge, applied, attempts, runTurn, settled } = makeTitleBridge({
+          currentTitle: () => DEFAULT_TITLE,
+          updates: ["Initial Title", "Initial Title", "Later Title"],
+          updateImpl: () => (fail ? Effect.fail(new Error("update failed")) : Effect.void),
+        })
+        await runTurn("ses-title-once-retry")
+        await settled("ses-title-once-retry")
+        expect(attempts).toEqual(["Initial Title"])
+        expect(applied).toEqual([])
+        fail = false
+        await runTurn("ses-title-once-retry")
+        await settled("ses-title-once-retry")
+        await runTurn("ses-title-once-retry")
+        await settled("ses-title-once-retry")
+        expect(attempts).toEqual(["Initial Title", "Initial Title"])
+        expect(applied).toEqual(["Initial Title"])
+        await bridge.disposeAll()
+      } finally {
+        if (prev === undefined) delete process.env.ANTIGRAVITY_ACP_TITLE_SYNC
+        else process.env.ANTIGRAVITY_ACP_TITLE_SYNC = prev
       }
     })
 

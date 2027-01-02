@@ -42,16 +42,23 @@ function buildModelEntries(models: readonly AcpDiscoveredModel[], bridgeGenerati
   }))
 }
 
+const TITLE_HOOK_WRAPPER_RE = /^Here is the first message of the conversation:\s*<message>([\s\S]*?)(?:<\/message>|$)/i
+
+function unwrapTitlePromptText(raw: string): string {
+  const trimmed = raw.trim()
+  const match = TITLE_HOOK_WRAPPER_RE.exec(trimmed)
+  return (match ? match[1] : trimmed).replace(/\s+/g, " ").trim()
+}
+
 function summarizeTitleFromMessages(messages: readonly any[]): string | undefined {
   let hasNonTextUserPart = false
   for (const msg of messages) {
     if (msg?.role !== "user" || !Array.isArray(msg.content)) continue
-    const text = msg.content
+    const raw = msg.content
       .filter((p: any) => p?.type === "text" && typeof p.text === "string")
       .map((p: any) => p.text)
       .join(" ")
-      .replace(/\s+/g, " ")
-      .trim()
+    const text = unwrapTitlePromptText(raw)
     if (text) return text.length > 60 ? `${text.slice(0, 57)}...` : text
     if (msg.content.some((p: any) => p?.type !== "text")) hasNonTextUserPart = true
   }
