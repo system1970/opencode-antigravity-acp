@@ -72,6 +72,14 @@ const toolMappings: readonly ToolMapping[] = [
     names: ["read_url_content", "search_web"], kind: "fetch", toolName: "webfetch",
     fields: { url: { aliases: ["Url", "url"], required: true } },
   },
+  {
+    names: ["invoke_subagent"], toolName: "task",
+    fields: {
+      subagent_type: { aliases: ["TypeName", "agent", "subagent_type"], required: true },
+      description: { aliases: ["Role", "description"], required: true },
+      prompt: { aliases: ["Prompt", "prompt"], required: true },
+    },
+  },
 ]
 
 const normalizeKey = (key: string) => key.replace(/_/g, "").toLowerCase()
