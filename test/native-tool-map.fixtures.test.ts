@@ -37,6 +37,26 @@ test("real captured edit_file maps to edit", () => {
   })
 })
 
+test("real captured update_steps maps to todowrite", () => {
+  const raw = {
+    steps: [
+      { title: "Inspect mapper", status: "done" },
+      { title: "Verify rendering", status: "in_progress" },
+      { title: "Open PR", status: "pending" },
+    ],
+  }
+  expect(mapNativeTool("update_steps", "other", raw)).toEqual({
+    toolName: "todowrite",
+    input: {
+      todos: [
+        { content: "Inspect mapper", status: "completed" },
+        { content: "Verify rendering", status: "in_progress" },
+        { content: "Open PR", status: "pending" },
+      ],
+    },
+  })
+})
+
 test("edit_file missing required Path falls back to acp_edit_file with raw input unchanged", () => {
   const raw = { Target: "foo", Replacement: "bar" }
   const result = mapNativeTool("edit_file", "edit", raw)

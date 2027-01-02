@@ -95,6 +95,31 @@ function fields(value: unknown) {
   }
 }
 
+const STEP_STATUS_MAP: Readonly<Record<string, string>> = {
+  pending: "pending",
+  in_progress: "in_progress",
+  done: "completed",
+  completed: "completed",
+  skipped: "cancelled",
+  failed: "cancelled",
+  cancelled: "cancelled",
+}
+
+function mapUpdateSteps(rawInput: unknown): { toolName: string; input: unknown } | undefined {
+  const steps = fields(rawInput).array("steps", "todos")
+  if (!steps) return undefined
+  const todos: Array<{ content: string; status: string }> = []
+  for (const entry of steps) {
+    const item = fields(entry)
+    const content = item.string("title", "content")
+    const rawStatus = item.string("status")?.toLowerCase()
+    const status = rawStatus ? STEP_STATUS_MAP[rawStatus] : undefined
+    if (!content || !status) return undefined
+    todos.push({ content, status })
+  }
+  return { toolName: "todowrite", input: { todos } }
+}
+
 /** Translate provider-executed tool args for display, not for local execution. */
 export function mapNativeTool(name: string, kind: string | undefined, rawInput: unknown): {
   toolName: string
@@ -104,6 +129,9 @@ export function mapNativeTool(name: string, kind: string | undefined, rawInput: 
   if (process.env.ANTIGRAVITY_ACP_NATIVE_TOOLS === "off") return legacy
 
   const normalizedName = name.toLowerCase()
+  if (normalizedName === "update_steps") {
+    return mapUpdateSteps(rawInput) ?? legacy
+  }
   const normalizedKind = kind?.toLowerCase()
   const args = fields(rawInput)
   const mapping = toolMappings.find((row) => row.names.includes(normalizedName))

@@ -142,6 +142,7 @@ Known `agy` tool calls show as native OpenCode cards by default. Only the displa
 | `find_by_name` | — | `glob` | `Pattern` → `pattern`, `SearchDirectory` → `path` |
 | `list_dir` | — | `list` | `DirectoryPath` → `path` |
 | `read_url_content`, `search_web` | `fetch` | `webfetch` | `Url` → `url` |
+| `update_steps` | — | `todowrite` | `steps[].title` → `todos[].content`, `steps[].status` → `todos[].status` |
 
 Names take precedence over fallback kinds. Multi-edit cards map the first replacement chunk. If any required field is missing, the call falls back to `acp_<name>` with the raw input unchanged. Execution is unchanged.
 
