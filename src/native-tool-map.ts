@@ -69,8 +69,12 @@ const toolMappings: readonly ToolMapping[] = [
     fields: { path: { aliases: ["DirectoryPath", "path"], required: true } },
   },
   {
-    names: ["read_url_content", "search_web"], kind: "fetch", toolName: "webfetch",
+    names: ["read_url_content"], kind: "fetch", toolName: "webfetch",
     fields: { url: { aliases: ["Url", "url"], required: true } },
+  },
+  {
+    names: ["search_web"], toolName: "websearch",
+    fields: { query: { aliases: ["Query", "query"], required: true } },
   },
 ]
 
