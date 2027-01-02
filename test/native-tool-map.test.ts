@@ -107,6 +107,34 @@ test("bash without a title falls back to a short command excerpt for description
   expect((mapped.input as Record<string, unknown>).description).toBe(`${long.slice(0, 117)}...`)
 })
 
+test("update_steps maps step checklists to todowrite and falls back on invalid payloads", () => {
+  expect(mapNativeTool("update_steps", "other", {
+    steps: [
+      { title: "Read code", status: "done" },
+      { title: "Patch mapper", status: "in_progress" },
+      { title: "Verify UI", status: "pending" },
+      { title: "Skip old step", status: "skipped" },
+      { title: "Failed check", status: "failed" },
+    ],
+  })).toEqual({
+    toolName: "todowrite",
+    input: {
+      todos: [
+        { content: "Read code", status: "completed" },
+        { content: "Patch mapper", status: "in_progress" },
+        { content: "Verify UI", status: "pending" },
+        { content: "Skip old step", status: "cancelled" },
+        { content: "Failed check", status: "cancelled" },
+      ],
+    },
+  })
+  const invalid = { steps: [{ title: "Missing status" }] }
+  expect(mapNativeTool("update_steps", "other", invalid)).toEqual({
+    toolName: "acp_update_steps",
+    input: invalid,
+  })
+})
+
 test("unknown tool preserves original spelling and input identity", () => {
   const raw = ["opaque args"]
   const result = mapNativeTool("Other_Tool", "other", raw)
