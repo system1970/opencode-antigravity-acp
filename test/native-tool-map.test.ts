@@ -29,6 +29,8 @@ const examples = [
     "edit", { filePath: "/repo/a", oldString: "before", newString: "" }],
   ["edit_file", "edit", { Path: "/repo/a", Target: "before", Replacement: "after" },
     "edit", { filePath: "/repo/a", oldString: "before", newString: "after" }],
+  ["edit_file", "edit", { Path: "/repo/a", Edits: [{ Target: "before", Replacement: "after" }] },
+    "edit", { filePath: "/repo/a", oldString: "before", newString: "after" }],
   ["replace_file_content", "edit", { path: "/repo/a", old_string: "a", new_string: "b" },
     "edit", { filePath: "/repo/a", oldString: "a", newString: "b" }],
   ["multi_replace_file_content", "edit", {

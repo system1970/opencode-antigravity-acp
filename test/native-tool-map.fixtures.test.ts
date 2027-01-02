@@ -37,6 +37,20 @@ test("real captured edit_file maps to edit", () => {
   })
 })
 
+test("real captured multi-edit edit_file with Edits maps to edit", () => {
+  const raw = {
+    Path: "/tmp/x/hello.txt",
+    Edits: [
+      { Target: "foo", Replacement: "bar" },
+      { Target: "baz", Replacement: "qux" },
+    ],
+  }
+  expect(mapNativeTool("edit_file", "edit", raw)).toEqual({
+    toolName: "edit",
+    input: { filePath: "/tmp/x/hello.txt", oldString: "foo", newString: "bar" },
+  })
+})
+
 test("edit_file missing required Path falls back to acp_edit_file with raw input unchanged", () => {
   const raw = { Target: "foo", Replacement: "bar" }
   const result = mapNativeTool("edit_file", "edit", raw)
